@@ -43,7 +43,7 @@
 
 #define PING_INTERVAL_MS 25000
 #define SILENCE_LIMIT_MS 70000
-#define HELLO_TIMEOUT_MS 15000
+#define HELLO_TIMEOUT_MS 10000 /* no welcome within this time: the attempt failed (protocol section 8.1) */
 #define PAIR_TIMEOUT_MS 20000
 #define DIRECT_TIMEOUT_MS 12000
 #define HANDSHAKE_TIMEOUT_MS 15000
@@ -59,9 +59,35 @@
 #define LINK_IDLE_MS 30000       /* a session of a link without connections ends after this time */
 #define LINK_PENDING 4           /* connections to a link's port that wait for its session */
 #define LEASE_RETRY_SECONDS 5
+#define FORGOTTEN_KEYS (2 * CZ_MAX_GRANT_KEYS) /* the cached keys and those of a document fetched for a welcome */
+#define REPORT_REFUSAL_MS 5000 /* session.update has no id: a RATE_LIMITED this soon after a report is taken to refuse it */
+#define RATE_LIMITED_DEFAULT_SECONDS 10 /* RATE_LIMITED without retryAfter: waited this long before asking again */
+/* Reconnecting (protocol section 8.1). */
+#define BACKOFF_FIRST_MS 1000
+#define BACKOFF_MAX_MS 300000 /* 5 minutes */
+#define RETRY_AFTER_MAX_SECONDS 600 /* a longer delay asked for is taken as this: a mistake must not silence a fleet for good */
+#define PROTOCOL_REVISION 1         /* the revision of the protocol document this library implements, sent in hello */
 
-/* Sessions opened to this device, and one per link. */
-#define SESSION_SLOTS (CZ_MAX_SESSIONS + CZ_MAX_LINKS)
+/*
+ * Sessions opened to this device, one more for a new one while it proves that it holds a shared
+ * key (only then does it take the place of a running one, see handle_offer and session_prove),
+ * and one per link.
+ */
+#define PENDING_SLOTS 1
+#define SESSION_SLOTS (CZ_MAX_SESSIONS + PENDING_SLOTS + CZ_MAX_LINKS)
+
+/*
+ * The free heap below which no further session is started next to running ones: a session through
+ * the relay measured about 65 KB on an ESP32-S3 (session, TLS connection to the relay). With less, the
+ * new one would fail anyway, and running sessions and the connection to the platform would run short.
+ */
+#ifndef CZ_SESSION_HEAP
+#if defined(ESP_PLATFORM)
+#define CZ_SESSION_HEAP (72u * 1024u)
+#else
+#define CZ_SESSION_HEAP 0u
+#endif
+#endif
 
 enum { MUX_DATA = 0, MUX_WINDOW_UPDATE = 1, MUX_PING = 2, MUX_GO_AWAY = 3 };
 enum { FLAG_SYN = 1, FLAG_ACK = 2, FLAG_FIN = 4, FLAG_RST = 8 };
@@ -168,6 +194,7 @@ typedef struct {
     struct cz_session *session;
     uint32_t idle_since;
     bool idle;
+    uint64_t hold_until; /* cz_millis64(): the platform answered RATE_LIMITED; no request before this */
 } cz_link_entry;
 
 typedef struct cz_session {
@@ -184,6 +211,9 @@ typedef struct cz_session {
     uint32_t lease_request_id;
     uint32_t lease_asked_at;
     int64_t lease_renew_at;
+    bool lease_held;      /* initiator: lease_renew_at is a wait the platform asked for (RATE_LIMITED) */
+    bool report_due;      /* "established" still has to be reported: signaling was down, or the report was refused */
+    uint32_t reported_at; /* cz_millis() of the last session.update about this session */
     uint32_t next_stream; /* initiator: the number of the next stream it opens */
     cz_noise_handshake *handshake; /* initiator: between its handshake message and the answer */
     char direct_failure[28];       /* initiator: why the session is not direct, or empty */
@@ -218,6 +248,8 @@ typedef struct cz_session {
     uint64_t bytes_sent;
     uint64_t bytes_received;
     bool ended;
+    bool proven;      /* opened to this device: the initiator has shown that it holds one of the shared keys */
+    uint32_t created; /* cz_millis() when the session was set up: which one is the oldest */
 } cz_session;
 
 typedef struct {
@@ -236,17 +268,20 @@ struct cz_agent {
     cz_service_entry services[CZ_MAX_SERVICES];
     int service_count;
     bool peer_to_peer;
+    bool replace_when_full; /* cz_config.replace_when_full */
     bool include_loopback;
     char *root_ca;
     char platform[48];
     cz_log_fn log;
     void *log_user;
 
+    char app_version[41]; /* sent as agentVersion */
+
     cz_state state;
     volatile bool stop;
     char last_error[40];
     char device_id[CZ_ID_SIZE];
-    int64_t clock_offset; /* platform time minus local uptime, in seconds */
+    int64_t clock_offset; /* platform time minus local uptime (cz_millis64), in seconds */
 
     cz_ws signal;
     bool signal_open;
@@ -255,15 +290,21 @@ struct cz_agent {
     uint32_t last_received;
     uint32_t last_ping;
     uint32_t next_attempt;
-    uint32_t backoff;
+    uint32_t backoff;      /* ms; doubles with every attempt that does not reach welcome, up to BACKOFF_MAX_MS */
+    bool was_welcomed;     /* the connection that just ended had reached welcome */
+    bool retry_conflict;   /* it was taken over by another connection of this device (CONFLICT) */
+    int retry_after;       /* seconds the control plane asked to wait, or 0 */
     uint32_t message_id;
     char stun[2][64];
     int stun_count;
 
     cz_grant_key grant_keys[CZ_MAX_GRANT_KEYS];
     int grant_key_count;
-    uint32_t keys_fetched_at;
-    bool keys_fetched;
+    uint64_t keys_next_fetch; /* cz_millis64(): no fetch of the keys before this */
+    /* Keys the latest welcome did not name (grantKeys): forgotten, and not taken from a later document either. */
+    char forgotten_kids[FORGOTTEN_KEYS][24];
+    uint8_t forgotten_next;
+    uint64_t update_hold_until; /* cz_millis64(): session.update was refused with RATE_LIMITED; none before this */
 
     char message[BUFFER_SIZE]; /* the signaling message being received, or an HTTP response */
     int message_used;
@@ -295,11 +336,18 @@ static void agent_log(cz_agent *agent, const char *format, ...)
     agent->log(line, agent->log_user);
 }
 
+/* The platform's time, Unix seconds. On the 64-bit clock: the 32-bit one wraps around after 49.7 days. */
 static int64_t agent_now(const cz_agent *agent)
 {
-    return agent->clock_offset + (int64_t)(cz_millis() / 1000u);
+    return agent->clock_offset + (int64_t)(cz_millis64() / 1000u);
 }
 
+static void agent_set_time(cz_agent *agent, int64_t server_time)
+{
+    agent->clock_offset = server_time - (int64_t)(cz_millis64() / 1000u);
+}
+
+/* For timestamps taken with cz_millis(): right across its wrap-around, for spans up to 49 days. */
 static bool elapsed(uint32_t since, uint32_t milliseconds)
 {
     return (uint32_t)(cz_millis() - since) >= milliseconds;
@@ -432,16 +480,28 @@ static char *signal_buffer(cz_agent *agent, size_t *capacity)
     return agent->scratch + CZ_WS_HEADROOM;
 }
 
+/*
+ * session.update. A report that cannot go out now (signaling is down, or the platform asked to wait
+ * with RATE_LIMITED) is not lost when it says "established": it is sent once that is possible
+ * (cz_agent_poll), on whatever connection the agent has then (protocol section 8). The end of a
+ * session that cannot be reported is not kept: the platform sees its lease run out.
+ */
 static void report_session(cz_session *session, const char *state, const char *error)
 {
     cz_agent *agent = session->agent;
     size_t capacity;
     char *json = signal_buffer(agent, &capacity);
     int length;
+    bool established = strcmp(state, "established") == 0;
     if (session->grant.session_id[0] == '\0') {
         return; /* a request the platform never granted: there is no session to report on */
     }
-    if (strcmp(state, "established") == 0) {
+    session->report_due = established;
+    if (!agent->welcomed || cz_millis64() < agent->update_hold_until) {
+        return;
+    }
+    session->reported_at = cz_millis();
+    if (established) {
         length = snprintf(json, capacity, "{\"t\":\"session.update\",\"d\":{\"sid\":\"%s\",\"state\":\"established\",\"mode\":\"%s\",\"trust\":\"shared-key\",\"transport\":\"%s\"",
                           session->grant.session_id, session->direct ? "direct" : "e2e-relay", session->direct ? "udp-kcp" : "relay-ws");
         if (session->direct_failure[0] != '\0') {
@@ -450,9 +510,12 @@ static void report_session(cz_session *session, const char *state, const char *e
         length += snprintf(json + length, capacity - (size_t)length, "}}");
     } else {
         length = snprintf(json, capacity, "{\"t\":\"session.update\",\"d\":{\"sid\":\"%s\",\"state\":\"%s\",\"error\":\"%s\",\"bytesSent\":%llu,\"bytesReceived\":%llu}}",
-                          session->grant.session_id, state, error, (unsigned long long)session->bytes_sent, (unsigned long long)session->bytes_received);
+                          session->grant.session_id, state, error, (unsigned long long)session->bytes_sent,
+                          (unsigned long long)session->bytes_received);
     }
-    signal_send(agent, length);
+    if (signal_send(agent, length)) {
+        session->report_due = false;
+    }
 }
 
 /* ---- Direct path: datagrams, STUN, KCP (protocol section 6) -------------------------------- */
@@ -826,6 +889,7 @@ static void direct_input(cz_session *session)
 
 static void session_end(cz_session *session, const char *reason, bool tell_peer);
 static void direct_log_summary(cz_session *session);
+static void refresh_grant_keys(cz_agent *agent, const char *token);
 
 /* Encrypts the `size` plaintext bytes at session->tx + TX_OFFSET and sends them as one message. */
 static bool session_send(cz_session *session, size_t size)
@@ -1114,7 +1178,12 @@ static void control_message(cz_session *session, cz_span message)
         cz_span token_value;
         char *token = (char *)malloc(CONTROL_SIZE);
         cz_grant renewed;
-        if (token != NULL && cz_json_member(value, "grant", &token_value) && cz_json_string(token_value, token, CONTROL_SIZE)
+        bool copied = token != NULL && cz_json_member(value, "grant", &token_value) && cz_json_string(token_value, token, CONTROL_SIZE);
+        if (copied) {
+            /* A renewal may be signed with a key this device has not met yet (protocol section 11.6). */
+            refresh_grant_keys(agent, token);
+        }
+        if (copied
             && cz_grant_verify(token, agent->grant_keys, agent->grant_key_count, agent_now(agent), false, (uint8_t *)agent->scratch, BUFFER_SIZE, &renewed) == NULL
             /* A renewal may only prolong this very session for the same two endpoints; it cannot widen anything. */
             && strcmp(renewed.session_id, session->grant.session_id) == 0 && strcmp(renewed.workspace_id, session->grant.workspace_id) == 0
@@ -1450,6 +1519,33 @@ static int path_read(cz_session *session, uint8_t *out, int capacity, const char
     }
 }
 
+/*
+ * The initiator of a session opened to this device has shown that it holds one of the shared keys:
+ * its handshake message was made with it. Only now does the session take the place of the oldest
+ * running one, when CZ_MAX_SESSIONS have proved themselves already.
+ */
+static void session_prove(cz_session *session)
+{
+    cz_agent *agent = session->agent;
+    int oldest = -1;
+    int count = 0;
+    session->proven = true;
+    for (int i = 0; i < SESSION_SLOTS; i++) {
+        cz_session *other = agent->sessions[i];
+        if (other == NULL || other == session || other->initiator || other->ended || !other->proven) {
+            continue;
+        }
+        count++;
+        if (oldest < 0 || (int32_t)(other->created - agent->sessions[oldest]->created) < 0) {
+            oldest = i;
+        }
+    }
+    if (count >= CZ_MAX_SESSIONS && oldest >= 0) {
+        /* Its memory is released by the main loop. */
+        session_end(agent->sessions[oldest], "SESSION_CLOSED", true);
+    }
+}
+
 /* Handles what arrived for a session that has a path. */
 static void session_pump(cz_session *session)
 {
@@ -1614,6 +1710,7 @@ static void session_pump(cz_session *session)
             return;
         }
         session_set_phase(session, PHASE_BIND);
+        session_prove(session);
     }
 
     if (session->phase < PHASE_BIND) {
@@ -2082,16 +2179,135 @@ static char *read_grant_message(cz_span data, char *session_id, size_t id_capaci
     return token;
 }
 
-/* The keys grants are signed with are fetched when a key appears that is not known yet. Uses the message buffer. */
+/*
+ * The keys grants are signed with are fetched when a grant names a key that is not known yet, at
+ * most once in 30 s (protocol section 11.6): for offers, grants and lease renewals alike. Uses the
+ * scratch buffer, so that it can run while the message buffer holds part of a signaling message.
+ */
+static bool grant_key_forgotten(const cz_agent *agent, const char *kid)
+{
+    for (int i = 0; i < FORGOTTEN_KEYS; i++) {
+        if (agent->forgotten_kids[i][0] != '\0' && strcmp(agent->forgotten_kids[i], kid) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Drops the cached key at `index`; with `remember`, a later document does not bring it back until a welcome names it. */
+static void grant_key_forget(cz_agent *agent, int index, bool remember)
+{
+    if (remember && !grant_key_forgotten(agent, agent->grant_keys[index].kid)) {
+        cz_copy(agent->forgotten_kids[agent->forgotten_next], sizeof agent->forgotten_kids[0], agent->grant_keys[index].kid);
+        agent->forgotten_next = (uint8_t)((agent->forgotten_next + 1) % FORGOTTEN_KEYS);
+    }
+    agent->grant_key_count--;
+    memmove(&agent->grant_keys[index], &agent->grant_keys[index + 1], (size_t)(agent->grant_key_count - index) * sizeof agent->grant_keys[0]);
+    memset(&agent->grant_keys[agent->grant_key_count], 0, sizeof agent->grant_keys[0]);
+}
+
+/*
+ * Fetches the keys grants are signed with, at most once in 30 s, and not before a Retry-After the
+ * API answered with (429, 503). The document replaces the cached keys: a key it no longer lists is
+ * forgotten (protocol section 11.6), and so are the keys the latest welcome did not name. Uses the
+ * scratch buffer, so that it can run while the message buffer holds a signaling message.
+ */
+static void fetch_grant_keys(cz_agent *agent)
+{
+    if (cz_millis64() < agent->keys_next_fetch) {
+        return;
+    }
+    int retry_after = 0;
+    agent->keys_next_fetch = cz_millis64() + KEY_REFRESH_MS;
+    int status = cz_http_request(&agent->api, ".well-known/jwks.json", NULL, agent->root_ca, agent->scratch, BUFFER_SIZE, &retry_after);
+    if ((status == 429 || status == 503) && retry_after > 0) {
+        uint64_t wait = (uint64_t)(retry_after > RETRY_AFTER_MAX_SECONDS ? RETRY_AFTER_MAX_SECONDS : retry_after) * 1000u;
+        if (wait > KEY_REFRESH_MS) {
+            agent->keys_next_fetch = cz_millis64() + wait;
+        }
+    }
+    if (status == 200) {
+        cz_grant_key keys[CZ_MAX_GRANT_KEYS];
+        int count = cz_grant_keys_parse(agent->scratch, strlen(agent->scratch), keys, CZ_MAX_GRANT_KEYS);
+        if (count > 0) {
+            /* A document without a usable key does not take away the keys this device has. */
+            memcpy(agent->grant_keys, keys, sizeof keys);
+            agent->grant_key_count = count;
+            for (int i = agent->grant_key_count - 1; i >= 0; i--) {
+                if (grant_key_forgotten(agent, agent->grant_keys[i].kid)) {
+                    grant_key_forget(agent, i, false);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * The keys are fetched when a grant names a key that is not known yet (protocol section 11.6): for
+ * offers, grants and lease renewals alike. A key the latest welcome did not name stays forgotten, and
+ * a grant signed with it is refused without asking.
+ */
 static void refresh_grant_keys(cz_agent *agent, const char *token)
 {
     char kid[24];
-    if (cz_grant_key_id(token, kid, sizeof kid) && !grant_key_known(agent, kid) && (!agent->keys_fetched || elapsed(agent->keys_fetched_at, KEY_REFRESH_MS))) {
-        agent->keys_fetched = true;
-        agent->keys_fetched_at = cz_millis();
-        if (cz_http_request(&agent->api, ".well-known/jwks.json", NULL, agent->root_ca, agent->message, BUFFER_SIZE) == 200) {
-            agent->grant_key_count = cz_grant_keys_parse(agent->message, strlen(agent->message), agent->grant_keys, CZ_MAX_GRANT_KEYS);
+    if (cz_grant_key_id(token, kid, sizeof kid) && !grant_key_known(agent, kid) && !grant_key_forgotten(agent, kid)) {
+        fetch_grant_keys(agent);
+    }
+}
+
+static void forget_unnamed_keys(cz_agent *agent, char (*named)[24], int count)
+{
+    for (int i = agent->grant_key_count - 1; i >= 0; i--) {
+        bool listed = false;
+        for (int k = 0; k < count; k++) {
+            listed = listed || strcmp(agent->grant_keys[i].kid, named[k]) == 0;
         }
+        if (!listed) {
+            agent_log(agent, "grant key %s: not named by the platform, forgotten", agent->grant_keys[i].kid);
+            grant_key_forget(agent, i, true);
+        }
+    }
+}
+
+/*
+ * welcome names the keys grants may be signed with now (grantKeys, protocol sections 8 and 11.6). A
+ * cached key it does not name is forgotten, and stays forgotten until a welcome names it again: a
+ * document fetched later (from a cache in between, say) does not bring it back. When welcome names a
+ * key that is not known, the document is fetched. Of a longer list only the first
+ * CZ_MAX_GRANT_KEYS count, as of the document. A key the control plane publishes ahead of using it
+ * is therefore to be named in grantKeys from then on.
+ */
+static void take_grant_key_ids(cz_agent *agent, cz_span list)
+{
+    char named[CZ_MAX_GRANT_KEYS][24];
+    int count = 0;
+    size_t cursor = 0;
+    cz_span item;
+    if (list.length < 2 || list.at[0] != '[') {
+        return; /* a control plane that does not send grantKeys yet */
+    }
+    while (count < CZ_MAX_GRANT_KEYS && cz_json_next(list, &cursor, &item)) {
+        if (cz_json_string(item, named[count], sizeof named[0]) && named[count][0] != '\0') {
+            count++;
+        }
+    }
+    /* What this welcome names is no longer forgotten; what it does not name is, from now on. */
+    for (int i = 0; i < FORGOTTEN_KEYS; i++) {
+        for (int k = 0; k < count; k++) {
+            if (strcmp(agent->forgotten_kids[i], named[k]) == 0) {
+                agent->forgotten_kids[i][0] = '\0';
+            }
+        }
+    }
+    forget_unnamed_keys(agent, named, count);
+    bool unknown = false;
+    for (int k = 0; k < count; k++) {
+        unknown = unknown || !grant_key_known(agent, named[k]);
+    }
+    if (unknown) {
+        /* A key that is new to this device. The document has it, maybe next to keys welcome did not name. */
+        fetch_grant_keys(agent);
+        forget_unnamed_keys(agent, named, count);
     }
 }
 
@@ -2103,7 +2319,7 @@ static void session_prepare(cz_session *session, cz_agent *agent)
     for (int i = 0; i < CZ_MAX_STREAMS; i++) {
         session->streams[i].fd = -1;
     }
-    session->phase_started = cz_millis();
+    session->phase_started = session->created = cz_millis();
 }
 
 /* Takes a verified grant's token into the session. */
@@ -2115,6 +2331,16 @@ static void session_take_grant(cz_session *session, char *token, bool peer_direc
     cz_sha256(token, strlen(token), digest);
     cz_hex(digest, sizeof digest, session->grant_hash);
     session->lease_expires = session->grant.issued_at + session->grant.lease_seconds;
+}
+
+/* Whether the heap leaves room for one more session next to the running ones (CZ_SESSION_HEAP). */
+static bool heap_allows_another(void)
+{
+#if CZ_SESSION_HEAP > 0
+    return cz_free_heap() >= CZ_SESSION_HEAP;
+#else
+    return true;
+#endif
 }
 
 /*
@@ -2153,38 +2379,88 @@ static void handle_offer(cz_agent *agent, cz_span data)
             refusal = "NO_PERMITTED_MODE";
         }
     }
+
+    /*
+     * Where the session waits for its handshake. A running session is not ended for it here: only
+     * once the initiator has shown that it holds a shared key does the new session take the place of
+     * the oldest one (session_prove). Anyone the platform lets through, with an access rule but
+     * without the key, would otherwise end the session of the device's real user at will.
+     * CZ_MAX_SESSIONS sessions run, one more may be proving itself; a newer offer takes the place of
+     * the oldest one that has not proved itself yet. The sessions this device opened itself have
+     * slots of their own.
+     */
+    int slot = -1;
+    if (refusal == NULL) {
+        int pending = -1;
+        int count = 0;
+        bool running = false;
+        for (int i = 0; i < SESSION_SLOTS; i++) {
+            cz_session *other = agent->sessions[i];
+            if (other != NULL && other->ended) {
+                session_free(other); /* ended, and not released by the main loop yet */
+                other = NULL;
+            }
+            if (other == NULL) {
+                slot = i;
+                continue;
+            }
+            running = true;
+            if (!other->initiator) {
+                count++;
+                if (!other->proven && (pending < 0 || (int32_t)(other->created - agent->sessions[pending]->created) < 0)) {
+                    pending = i;
+                }
+            }
+        }
+        if (count >= CZ_MAX_SESSIONS + PENDING_SLOTS) {
+            slot = pending; /* there is always one: at most CZ_MAX_SESSIONS have proved themselves */
+            if (slot >= 0) {
+                session_end(agent->sessions[slot], "SESSION_CLOSED", true);
+                session_free(agent->sessions[slot]);
+            }
+        } else if (running && !heap_allows_another()) {
+            /*
+             * No memory for the new one next to the running ones. With replace_when_full the oldest session
+             * opened to this device makes room for it, at once: the newcomer's handshake needs that memory.
+             */
+            int oldest = -1;
+            if (agent->replace_when_full) {
+                for (int i = 0; i < SESSION_SLOTS; i++) {
+                    cz_session *other = agent->sessions[i];
+                    if (other != NULL && !other->initiator && !other->ended && (oldest < 0 || (int32_t)(other->created - agent->sessions[oldest]->created) < 0)) {
+                        oldest = i;
+                    }
+                }
+            }
+            if (oldest >= 0) {
+                agent_log(agent, "connection from %s: not enough memory next to the running sessions (%u bytes free); the oldest one makes room", peer_name, (unsigned)cz_free_heap());
+                session_end(agent->sessions[oldest], "SESSION_CLOSED", true);
+                session_free(agent->sessions[oldest]);
+                if (slot < 0) {
+                    slot = oldest;
+                }
+                /* Still short (another session, or this device's own, holds the rest): refused after all. */
+                bool others = false;
+                for (int i = 0; i < SESSION_SLOTS; i++) {
+                    others = others || agent->sessions[i] != NULL;
+                }
+                if (others && !heap_allows_another()) {
+                    agent_log(agent, "connection from %s: still not enough memory (%u bytes free)", peer_name, (unsigned)cz_free_heap());
+                    slot = -1;
+                }
+            } else {
+                agent_log(agent, "connection from %s: not enough memory next to the running sessions (%u bytes free)", peer_name, (unsigned)cz_free_heap());
+                slot = -1;
+            }
+        }
+        if (slot < 0) {
+            refusal = "DEVICE_REJECTED";
+        }
+    }
     send_answer(agent, session_id, refusal);
     if (refusal != NULL) {
         agent_log(agent, "refused connection from %s (%s)", peer_name, refusal);
         cz_copy(agent->last_error, sizeof agent->last_error, refusal);
-        free(token);
-        free(session);
-        return;
-    }
-
-    /*
-     * A new session takes the place of the oldest one opened to this device when CZ_MAX_SESSIONS of
-     * them are running. The sessions this device opened itself have slots of their own.
-     */
-    int slot = -1;
-    int oldest = -1;
-    int count = 0;
-    for (int i = 0; i < SESSION_SLOTS; i++) {
-        if (agent->sessions[i] == NULL) {
-            slot = i;
-        } else if (!agent->sessions[i]->initiator) {
-            count++;
-            if (oldest < 0 || (int32_t)(agent->sessions[i]->phase_started - agent->sessions[oldest]->phase_started) < 0) {
-                oldest = i;
-            }
-        }
-    }
-    if ((count >= CZ_MAX_SESSIONS || slot < 0) && oldest >= 0) {
-        slot = oldest;
-        session_end(agent->sessions[slot], "SESSION_CLOSED", true);
-        session_free(agent->sessions[slot]);
-    }
-    if (slot < 0) {
         free(token);
         free(session);
         return;
@@ -2227,6 +2503,16 @@ static void link_drop_pending(cz_link_entry *link)
             link->pending[i] = -1;
         }
     }
+}
+
+/* The session no longer serves its link. Connections that wait for the link keep waiting, for the link's next request. */
+static void link_detach(cz_session *session)
+{
+    if (session->link != NULL && session->link->session == session) {
+        session->link->session = NULL;
+        session->link->idle = false;
+    }
+    session->link = NULL;
 }
 
 /* The link's port, on the loopback address only: what it leads to is for this device alone. */
@@ -2417,7 +2703,12 @@ static void handle_lease_grant(cz_agent *agent, cz_session *session, cz_span dat
     if (cz_json_member(data, "grant", &value) && value.length > 2) {
         token = (char *)malloc(value.length);
     }
-    if (token == NULL || !cz_json_string(value, token, value.length) || !session->established
+    bool copied = token != NULL && cz_json_string(value, token, value.length);
+    if (copied) {
+        /* The renewal may be signed with a key this device has not met yet (protocol section 11.6). */
+        refresh_grant_keys(agent, token);
+    }
+    if (!copied || !session->established
         || cz_grant_verify(token, agent->grant_keys, agent->grant_key_count, agent_now(agent), false, (uint8_t *)agent->scratch, BUFFER_SIZE, &renewed) != NULL
         || strcmp(renewed.session_id, session->grant.session_id) != 0 || strcmp(renewed.workspace_id, session->grant.workspace_id) != 0
         || strcmp(renewed.initiator_id, session->grant.initiator_id) != 0 || strcmp(renewed.device_id, session->grant.device_id) != 0
@@ -2505,7 +2796,7 @@ static void links_tick(cz_agent *agent, fd_set *readable)
         }
         cz_session *session = link->session;
         if (session == NULL) {
-            if (waiting && agent->welcomed) {
+            if (waiting && agent->welcomed && cz_millis64() >= link->hold_until) {
                 link_start(agent, link);
             }
             continue;
@@ -2548,6 +2839,19 @@ static void signal_close(cz_agent *agent)
     }
     agent->signal_open = false;
     agent->welcomed = false;
+    /*
+     * Running sessions are not ended: they belong to their initiator, not to this connection, and
+     * run on their own path (protocol section 8). A request for a link that has no answer yet is
+     * given up, because its answer would come on this connection; the connections waiting for the
+     * link wait for the request made after the next welcome.
+     */
+    for (int i = 0; i < SESSION_SLOTS; i++) {
+        cz_session *session = agent->sessions[i];
+        if (session != NULL && !session->ended && session->initiator && session->phase == PHASE_REQUEST) {
+            link_detach(session);
+            session_end(session, "SIGNALING_UNAVAILABLE", false);
+        }
+    }
     agent->message_used = 0;
     agent->message_overflow = false;
     if (agent->state == CZ_STATE_ONLINE) {
@@ -2555,16 +2859,37 @@ static void signal_close(cz_agent *agent)
     }
 }
 
+/*
+ * The platform withdrew this device, wherever it says so: the agent stops. A token the signaling
+ * connection does not accept (UNAUTHENTICATED) is not among them: the agent logs in again, with its
+ * back-off, because a control plane node may not be able to validate a token another one issued
+ * yet (protocol section 8.1). PROTOCOL_UNSUPPORTED: this library is older than the platform accepts; it
+ * stays refused until the firmware is built with a newer one.
+ */
 static bool is_final(const char *code)
 {
-    return strcmp(code, "DEVICE_REVOKED") == 0 || strcmp(code, "CREDENTIAL_REVOKED") == 0 || strcmp(code, "UNAUTHENTICATED") == 0
-        || strcmp(code, "IDENTITY_NOT_REGISTERED") == 0 || strcmp(code, "INVALID_REQUEST") == 0 || strcmp(code, "CONFLICT") == 0;
+    return strcmp(code, "DEVICE_REVOKED") == 0 || strcmp(code, "CREDENTIAL_REVOKED") == 0 || strcmp(code, "IDENTITY_NOT_REGISTERED") == 0
+        || strcmp(code, "PROTOCOL_UNSUPPORTED") == 0;
+}
+
+/* The answer to the login with the device key, when the API itself named the code: is it for good? */
+static bool login_final(int status, const char *code)
+{
+    if (status == 401) {
+        return strcmp(code, "UNAUTHENTICATED") == 0 || is_final(code);
+    }
+    /* A name that is not valid, or one that belongs to a device enrolled with a key of its own: trying again does not change it. */
+    return is_final(code) || strcmp(code, "INVALID_REQUEST") == 0 || strcmp(code, "CONFLICT") == 0;
 }
 
 static void agent_refused(cz_agent *agent, const char *code)
 {
     cz_copy(agent->last_error, sizeof agent->last_error, code);
-    agent_log(agent, "the platform does not accept this device (%s); stopped", code);
+    if (strcmp(code, "PROTOCOL_UNSUPPORTED") == 0) {
+        agent_log(agent, "the platform needs a newer Connectivitizer library than %s: update it and build the firmware again; stopped", CZ_VERSION);
+    } else {
+        agent_log(agent, "the platform does not accept this device (%s); stopped", code);
+    }
     for (int i = 0; i < SESSION_SLOTS; i++) {
         if (agent->sessions[i] != NULL) {
             session_end(agent->sessions[i], code, true);
@@ -2572,6 +2897,69 @@ static void agent_refused(cz_agent *agent, const char *code)
     }
     signal_close(agent);
     agent->state = CZ_STATE_REFUSED;
+}
+
+/*
+ * RATE_LIMITED (protocol sections 8 and 9): the control plane refused a message that came too often.
+ * Its `type` names the kind; no message of that kind is sent before `retryAfter` is over. It is never
+ * final. `re` names the refused message when it had an id (connect.request, lease.request); a
+ * control plane that does not send `type` yet is understood by `re` alone.
+ */
+static void rate_limited(cz_agent *agent, cz_span data, const char *re)
+{
+    char kind[24] = "";
+    cz_span value;
+    int64_t wait = RATE_LIMITED_DEFAULT_SECONDS;
+    if (cz_json_member(data, "retryAfter", &value) && cz_json_int(value, &wait)) {
+        wait = wait < 1 ? 1 : wait > RETRY_AFTER_MAX_SECONDS ? RETRY_AFTER_MAX_SECONDS : wait;
+    }
+    text_member(data, "type", kind, sizeof kind);
+    uint64_t until = cz_millis64() + (uint64_t)wait * 1000u;
+    cz_session *requester = find_requester(agent, re, 'c');
+    if (strcmp(kind, "connect.request") == 0 || (kind[0] == '\0' && requester != NULL)) {
+        /* The connections that wait for a link wait for its request after that time. */
+        for (int i = 0; i < agent->link_count; i++) {
+            if (requester == NULL || requester->link == &agent->links[i]) {
+                agent->links[i].hold_until = until;
+            }
+        }
+        if (requester != NULL) {
+            requester->request_id = 0;
+            link_detach(requester);
+            session_end(requester, "RATE_LIMITED", false);
+        }
+        agent_log(agent, "the platform asks to wait %d s before asking for a session (RATE_LIMITED)", (int)wait);
+        return;
+    }
+    requester = find_requester(agent, re, 'l');
+    if (strcmp(kind, "lease.request") == 0 || (kind[0] == '\0' && requester != NULL)) {
+        /* The session runs on: its lease is asked for after that time (it ends if the lease runs out first). */
+        for (int i = 0; i < SESSION_SLOTS; i++) {
+            cz_session *session = agent->sessions[i];
+            if (session == NULL || session->ended || !session->initiator || (requester != NULL && session != requester)) {
+                continue;
+            }
+            if (session->lease_request_id != 0 || session->lease_renew_at < agent_now(agent) + wait) {
+                session->lease_request_id = 0;
+                session->lease_renew_at = agent_now(agent) + wait;
+                session->lease_held = true;
+            }
+        }
+        agent_log(agent, "the platform asks to wait %d s before renewing a lease (RATE_LIMITED)", (int)wait);
+        return;
+    }
+    if (strcmp(kind, "session.update") == 0) {
+        /* session.update has no id: an "established" reported just before is taken as refused and sent again after that time. */
+        agent->update_hold_until = until;
+        for (int i = 0; i < SESSION_SLOTS; i++) {
+            cz_session *session = agent->sessions[i];
+            if (session != NULL && !session->ended && session->established && !elapsed(session->reported_at, REPORT_REFUSAL_MS)) {
+                session->report_due = true;
+            }
+        }
+        agent_log(agent, "the platform asks to wait %d s before reporting on sessions (RATE_LIMITED)", (int)wait);
+    }
+    /* Other kinds (ping, connect.answer) are not repeated by this device; services.sync it does not send. */
 }
 
 static void handle_signal(cz_agent *agent, cz_span message)
@@ -2585,7 +2973,7 @@ static void handle_signal(cz_agent *agent, cz_span message)
     if (strcmp(type, "welcome") == 0) {
         int64_t server_time = 0;
         if (cz_json_member(data, "serverTime", &value) && cz_json_int(value, &server_time) && server_time > 0) {
-            agent->clock_offset = server_time - (int64_t)(cz_millis() / 1000u);
+            agent_set_time(agent, server_time);
         }
         agent->stun_count = 0;
         if (cz_json_member(data, "stunServers", &value)) {
@@ -2598,19 +2986,47 @@ static void handle_signal(cz_agent *agent, cz_span message)
             }
         }
         agent->welcomed = true;
+        agent->was_welcomed = true;
         agent->state = CZ_STATE_ONLINE;
-        agent->backoff = 1000;
+        agent->backoff = BACKOFF_FIRST_MS; /* only welcome resets the back-off */
         agent->last_error[0] = '\0';
         agent_log(agent, "connected as device '%s'", agent->name);
+        if (cz_json_member(data, "grantKeys", &value)) {
+            take_grant_key_ids(agent, value);
+        }
+        /*
+         * Sessions do not belong to a signaling connection (protocol section 8): those opened to this
+         * device run on, and those it opened itself renew their lease and report on this connection
+         * now, so that the control plane (maybe another instance of it) knows where their initiator is.
+         */
+        for (int i = 0; i < SESSION_SLOTS; i++) {
+            cz_session *session = agent->sessions[i];
+            if (session != NULL && !session->ended && session->initiator && session->established) {
+                session->lease_request_id = 0; /* asked on the old connection: its answer does not come */
+                if (!session->lease_held) {
+                    session->lease_renew_at = agent_now(agent);
+                }
+                session->report_due = true;
+            }
+        }
         /* The network is up: let it acquire IPv6 addresses, which the direct path offers once there are global ones. */
         cz_ipv6_enable();
     } else if (strcmp(type, "error") == 0 && !agent->welcomed) {
+        /* The platform did not take hello. An attempt that failed: the back-off doubles, and a delay the platform asks for comes first. */
         char code[40] = "INVALID_REQUEST";
+        int64_t seconds = 0;
         text_member(data, "code", code, sizeof code);
+        /* INVALID_REQUEST in reply to hello is tried again (protocol section 8.1): a control plane that checks hello
+           more strictly must not stop a fleet for good. Only the login's INVALID_REQUEST (a name that is not valid) is final. */
         if (is_final(code)) {
             agent_refused(agent, code);
         } else {
+            if (cz_json_member(data, "retryAfter", &value) && cz_json_int(value, &seconds) && seconds > 0) {
+                agent->retry_after = seconds > RETRY_AFTER_MAX_SECONDS ? RETRY_AFTER_MAX_SECONDS : (int)seconds;
+            }
+            agent->retry_conflict = strcmp(code, "CONFLICT") == 0;
             cz_copy(agent->last_error, sizeof agent->last_error, code);
+            agent_log(agent, "the platform did not register the device (%s)", code);
             signal_close(agent);
         }
     } else if (strcmp(type, "error") == 0) {
@@ -2619,6 +3035,10 @@ static void handle_signal(cz_agent *agent, cz_span message)
         char code[40] = "INVALID_REQUEST";
         text_member(message, "re", re, sizeof re);
         text_member(data, "code", code, sizeof code);
+        if (strcmp(code, "RATE_LIMITED") == 0) {
+            rate_limited(agent, data, re);
+            return;
+        }
         cz_session *session = find_requester(agent, re, 'c');
         if (session != NULL) {
             session->request_id = 0;
@@ -2713,15 +3133,17 @@ static void signal_pump(cz_agent *agent)
             char reason[40];
             cz_copy(reason, sizeof reason, agent->signal.close_reason);
             agent_log(agent, "disconnected from the platform (%s)", reason[0] != '\0' ? reason : "connection lost");
-            if (is_final(reason) && strcmp(reason, "CONFLICT") != 0 && strcmp(reason, "INVALID_REQUEST") != 0) {
+            if (is_final(reason)) {
                 agent_refused(agent, reason);
             } else {
                 signal_close(agent);
                 if (strcmp(reason, "CONFLICT") == 0) {
-                    /* Another device logged in under this name. Do not fight over it every second. */
+                    /* Another connection of this device took over. Two agents with the same key must not knock each other off every second. */
                     agent_log(agent, "another device is using the name '%s'", agent->name);
                     cz_copy(agent->last_error, sizeof agent->last_error, reason);
-                    agent->backoff = 15000;
+                    agent->retry_conflict = true;
+                } else if (reason[0] != '\0') {
+                    cz_copy(agent->last_error, sizeof agent->last_error, reason);
                 }
             }
             return;
@@ -2752,18 +3174,69 @@ static void signal_pump(cz_agent *agent)
 
 /* ---- Connecting to the platform ------------------------------------------------------------ */
 
-/* The next connection attempt: a random time between half and the whole back-off. A fleet refused or dropped together
- * (an outage, a restart, the platform shedding load) must not come back together: with little or no jitter it came
- * back in waves that the platform could not take, with nothing to do in between. */
-static void schedule_retry(cz_agent *agent)
+/* A random time from `low` to `high` milliseconds. */
+static uint32_t random_ms(uint32_t low, uint32_t high)
 {
-    uint8_t jitter[2];
-    cz_random(jitter, sizeof jitter);
-    agent->next_attempt = cz_millis() + agent->backoff / 2 + (uint32_t)(((jitter[0] << 8) | jitter[1]) % (agent->backoff / 2 + 1));
+    uint8_t bytes[4];
+    if (high <= low) {
+        return low;
+    }
+    cz_random(bytes, sizeof bytes);
+    return low + get32(bytes) % (high - low + 1);
 }
 
+/*
+ * When to try again, after a connection to the platform ended or an attempt failed (protocol
+ * section 8.1). A fleet refused or dropped together (an outage, a restart, the platform shedding
+ * load) must not come back together: every wait is random, and every attempt that does not reach
+ * welcome doubles the back-off, an error reply to hello and a connection lost before welcome as much
+ * as a refused login; so does every loss of a welcomed connection, after its first, short wait. Returns the wait in milliseconds.
+ */
+static uint32_t retry_later(cz_agent *agent)
+{
+    uint32_t wait;
+    if (agent->retry_conflict) {
+        wait = random_ms(15000, 30000); /* another connection of this device took over */
+    } else if (agent->was_welcomed) {
+        wait = random_ms(1000, 5000); /* a connection the control plane dropped, maybe with all the others */
+    } else {
+        wait = random_ms(agent->backoff / 2, agent->backoff);
+    }
+    if (agent->retry_after > 0) {
+        /* The control plane's delay plus up to a quarter of it, when that is longer. */
+        uint32_t delay = (uint32_t)agent->retry_after * 1000u;
+        delay += random_ms(0, delay / 4);
+        if (delay > wait) {
+            wait = delay;
+        }
+    }
+    agent->backoff = agent->backoff * 2 > BACKOFF_MAX_MS ? BACKOFF_MAX_MS : agent->backoff * 2;
+    agent->was_welcomed = false;
+    agent->retry_conflict = false;
+    agent->retry_after = 0;
+    agent->next_attempt = cz_millis() + wait;
+    return wait;
+}
+
+/* An attempt to connect failed: logged with the time until the next one. */
+static void attempt_failed(cz_agent *agent, const char *what)
+{
+    uint32_t wait = retry_later(agent);
+    agent_log(agent, "%s; retrying in %u.%u s", what, (unsigned)(wait / 1000u), (unsigned)(wait % 1000u / 100u));
+}
+
+/* Retry-After of a refusal that asks to come back later. */
+static void take_retry_after(cz_agent *agent, int status, int seconds)
+{
+    if ((status == 503 || status == 429) && seconds > 0) {
+        agent->retry_after = seconds > RETRY_AFTER_MAX_SECONDS ? RETRY_AFTER_MAX_SECONDS : seconds;
+    }
+}
+
+/* Logs in, opens the signaling connection and sends hello. When that fails, the next attempt is scheduled. */
 static void agent_connect(cz_agent *agent)
 {
+    char what[96];
     /* 1. Log in with the device key and the name: the answer is a short-lived token. */
     int length = snprintf(agent->scratch, BUFFER_SIZE, "{\"key\":");
     length += cz_json_quote(agent->scratch + length, BUFFER_SIZE - (size_t)length, agent->device_key);
@@ -2771,51 +3244,56 @@ static void agent_connect(cz_agent *agent)
     length += cz_json_quote(agent->scratch + length, BUFFER_SIZE - (size_t)length, agent->name);
     length += snprintf(agent->scratch + length, BUFFER_SIZE - (size_t)length, ",\"platform\":");
     length += cz_json_quote(agent->scratch + length, BUFFER_SIZE - (size_t)length, agent->platform);
-    snprintf(agent->scratch + length, BUFFER_SIZE - (size_t)length, ",\"agentVersion\":\"" CZ_VERSION "\"}");
+    length += snprintf(agent->scratch + length, BUFFER_SIZE - (size_t)length, ",\"agentVersion\":");
+    length += cz_json_quote(agent->scratch + length, BUFFER_SIZE - (size_t)length, agent->app_version);
+    snprintf(agent->scratch + length, BUFFER_SIZE - (size_t)length, "}");
 
-    int status = cz_http_request(&agent->api, "v1/auth/device-key/token", agent->scratch, agent->root_ca, agent->message, BUFFER_SIZE);
+    int retry_after = 0;
+    int status = cz_http_request(&agent->api, "v1/auth/device-key/token", agent->scratch, agent->root_ca, agent->message, BUFFER_SIZE, &retry_after);
     cz_span response = { agent->message, status > 0 ? strlen(agent->message) : 0 };
     cz_span value;
     if (status != 200) {
         char code[40];
         /* Only the API names its refusals. An answer without a code comes from something in between
            (a proxy while the API restarts, a captive portal) and is a passing failure. */
-        if (status < 0) {
-            cz_copy(code, sizeof code, "SIGNALING_UNAVAILABLE");
-        } else if (!text_member(response, "error", code, sizeof code)) {
+        bool named = status > 0 && text_member(response, "error", code, sizeof code);
+        if (!named) {
             cz_copy(code, sizeof code, status == 401 ? "UNAUTHENTICATED" : "SIGNALING_UNAVAILABLE");
         }
-        if (status > 0 && is_final(code)) {
+        if (named && login_final(status, code)) {
             agent_refused(agent, code);
         } else {
             cz_copy(agent->last_error, sizeof agent->last_error, code);
-            agent_log(agent, "platform unavailable (%s); retrying in %u s", code, (unsigned)(agent->backoff / 1000u));
+            take_retry_after(agent, status, retry_after);
+            snprintf(what, sizeof what, "platform unavailable (%s)", code);
+            attempt_failed(agent, what);
         }
         return;
     }
     int64_t server_time = 0;
-    if (!text_member(response, "endpointId", agent->device_id, sizeof agent->device_id) || !cz_json_member(response, "accessToken", &value)) {
+    if (!text_member(response, "endpointId", agent->device_id, sizeof agent->device_id) || !cz_json_member(response, "accessToken", &value)
+        || value.length < 3 || value.length > BUFFER_SIZE - 64) {
         cz_copy(agent->last_error, sizeof agent->last_error, "INVALID_REQUEST");
-        agent_log(agent, "the platform's answer to the login was not understood; retrying in %u s", (unsigned)(agent->backoff / 1000u));
+        attempt_failed(agent, "the platform's answer to the login was not understood");
         return;
     }
     cz_span token = value;
     if (cz_json_member(response, "serverTime", &value) && cz_json_int(value, &server_time) && server_time > 0) {
-        agent->clock_offset = server_time - (int64_t)(cz_millis() / 1000u);
+        agent_set_time(agent, server_time);
     }
 
     /* 2. Open the signaling channel with that token. */
     char url[320];
     snprintf(url, sizeof url, "%s://%s:%u%s/v1/signal", agent->api.secure ? "wss" : "ws", agent->api.host, (unsigned)agent->api.port,
              strcmp(agent->api.path, "/") == 0 ? "" : agent->api.path);
-    if (token.length < 3 || token.length > BUFFER_SIZE - 64) {
-        return;
-    }
     snprintf(agent->scratch, BUFFER_SIZE, "Authorization: Bearer %.*s\r\n", (int)token.length - 2, token.at + 1);
     char error[40];
     if (!cz_ws_open(&agent->signal, url, agent->scratch, agent->root_ca, error, sizeof error)) {
-        cz_copy(agent->last_error, sizeof agent->last_error, strcmp(error, "RELAY_UNREACHABLE") == 0 ? "SIGNALING_UNAVAILABLE" : error);
-        agent_log(agent, "signaling unavailable (%s); retrying in %u s", agent->last_error, (unsigned)(agent->backoff / 1000u));
+        /* Refused with 401 (a token this node does not accept): the next attempt logs in again, with the back-off. */
+        cz_copy(agent->last_error, sizeof agent->last_error, strcmp(error, "RELAY_UNREACHABLE") == 0 || strcmp(error, "RELAY_REJECTED") == 0 ? "SIGNALING_UNAVAILABLE" : error);
+        take_retry_after(agent, agent->signal.status, agent->signal.retry_after);
+        snprintf(what, sizeof what, "signaling unavailable (%s)", agent->last_error);
+        attempt_failed(agent, what);
         return;
     }
     agent->signal_open = true;
@@ -2825,8 +3303,11 @@ static void agent_connect(cz_agent *agent)
     /* 3. Say what this device can do and which services it declares. Targets are never sent. */
     size_t capacity;
     char *json = signal_buffer(agent, &capacity);
-    length = snprintf(json, capacity, "{\"t\":\"hello\",\"id\":\"1\",\"d\":{\"caps\":[\"mux.yamux\",\"path.relay-ws\",\"e2e.shared-key\"%s],\"agentVersion\":\"" CZ_VERSION "\",\"platform\":",
-                      agent->peer_to_peer ? ",\"path.udp-kcp\"" : "");
+    length = snprintf(json, capacity, "{\"t\":\"hello\",\"id\":\"1\",\"d\":{\"caps\":[\"mux.yamux\",\"path.relay-ws\",\"e2e.shared-key\"%s],"
+                      "\"sdk\":\"esp32\",\"sdkVersion\":\"" CZ_VERSION "\",\"protocol\":%d,\"agentVersion\":",
+                      agent->peer_to_peer ? ",\"path.udp-kcp\"" : "", PROTOCOL_REVISION);
+    length += cz_json_quote(json + length, capacity - (size_t)length, agent->app_version);
+    length += snprintf(json + length, capacity - (size_t)length, ",\"platform\":");
     length += cz_json_quote(json + length, capacity - (size_t)length, agent->platform);
     length += snprintf(json + length, capacity - (size_t)length, ",\"services\":[");
     for (int i = 0; i < agent->service_count; i++) {
@@ -2837,6 +3318,8 @@ static void agent_connect(cz_agent *agent)
     length += snprintf(json + length, capacity - (size_t)length, "]}}");
     if (!signal_send(agent, length)) {
         signal_close(agent);
+        cz_copy(agent->last_error, sizeof agent->last_error, "SIGNALING_UNAVAILABLE");
+        attempt_failed(agent, "signaling unavailable (SIGNALING_UNAVAILABLE)");
     }
 }
 
@@ -2859,16 +3342,12 @@ void cz_agent_poll(cz_agent *agent, int max_wait_ms)
         return;
     }
 
-    /* Connect when it is time to. */
+    /* Connect when it is time to. A failed attempt schedules the next one itself. */
     if (!agent->signal_open) {
         if ((int32_t)(cz_millis() - agent->next_attempt) < 0) {
             cz_sleep_ms(max_wait_ms < 50 ? max_wait_ms : 50);
         } else {
             agent_connect(agent);
-            if (!agent->signal_open && agent->state != CZ_STATE_REFUSED) {
-                schedule_retry(agent);
-                agent->backoff = agent->backoff * 2 > 30000 ? 30000 : agent->backoff * 2;
-            }
         }
     }
 
@@ -2935,11 +3414,14 @@ void cz_agent_poll(cz_agent *agent, int max_wait_ms)
     }
 
     /* The platform. */
+    bool was_open = agent->signal_open;
     if (agent->signal_open) {
         signal_pump(agent);
     }
     if (agent->signal_open) {
         if (!agent->welcomed && elapsed(agent->connected_at, HELLO_TIMEOUT_MS)) {
+            agent_log(agent, "no welcome from the platform within %u s", (unsigned)(HELLO_TIMEOUT_MS / 1000u));
+            cz_copy(agent->last_error, sizeof agent->last_error, "SIGNALING_TIMEOUT");
             signal_close(agent);
         } else if (elapsed(agent->last_received, SILENCE_LIMIT_MS)) {
             agent_log(agent, "the platform went silent; reconnecting");
@@ -2952,9 +3434,10 @@ void cz_agent_poll(cz_agent *agent, int max_wait_ms)
                 signal_close(agent);
             }
         }
-        if (!agent->signal_open) {
-            schedule_retry(agent);
-        }
+    }
+    if (was_open && !agent->signal_open && agent->state != CZ_STATE_REFUSED) {
+        uint32_t wait = retry_later(agent);
+        agent_log(agent, "reconnecting in %u.%u s", (unsigned)(wait / 1000u), (unsigned)(wait % 1000u / 100u));
     }
 
     links_tick(agent, &readable);
@@ -3004,12 +3487,16 @@ void cz_agent_poll(cz_agent *agent, int max_wait_ms)
                 if (session->lease_request_id == 0 && agent_now(agent) >= session->lease_renew_at) {
                     size_t capacity;
                     char *json = signal_buffer(agent, &capacity);
+                    session->lease_held = false;
                     session->lease_request_id = ++agent->message_id;
                     session->lease_asked_at = cz_millis();
                     signal_send(agent, snprintf(json, capacity, "{\"t\":\"lease.request\",\"id\":\"l%u\",\"d\":{\"sid\":\"%s\"}}",
                                                 (unsigned)session->lease_request_id, session->grant.session_id));
                 }
             }
+        }
+        if (!session->ended && session->report_due && session->established && agent->welcomed && cz_millis64() >= agent->update_hold_until) {
+            report_session(session, "established", "");
         }
         if (session->ended) {
             session_free(session);
@@ -3067,9 +3554,11 @@ cz_agent *cz_agent_create(const cz_config *config)
     }
     agent->log = config->log;
     agent->log_user = config->log_user;
-    agent->backoff = 1000;
-    agent->next_attempt = cz_millis();
+    agent->backoff = BACKOFF_FIRST_MS;
+    /* Devices powered on together (after a power cut) do not log in in the same instant (protocol section 8.1). */
+    agent->next_attempt = cz_millis() + random_ms(0, 1000);
     agent->peer_to_peer = !config->disable_peer_to_peer;
+    agent->replace_when_full = config->replace_when_full;
     agent->include_loopback = config->include_loopback;
     cz_copy(agent->platform, sizeof agent->platform, config->platform != NULL ? config->platform : cz_platform_name());
 
@@ -3080,6 +3569,8 @@ cz_agent *cz_agent_create(const cz_config *config)
         problem = "the device key is missing; it starts with czd_ and is created in the workspace";
     } else if (config->name == NULL || config->name[0] == '\0' || strlen(config->name) >= sizeof agent->name) {
         problem = "the device needs a name of at most 60 characters";
+    } else if (config->app_version != NULL && strlen(config->app_version) >= sizeof agent->app_version) {
+        problem = "the app version may have at most 40 characters";
     }
     for (int i = 0; problem == NULL && i < CZ_MAX_SHARED_KEYS; i++) {
         if (config->shared_keys[i] != NULL) {
@@ -3145,6 +3636,9 @@ cz_agent *cz_agent_create(const cz_config *config)
 
     cz_copy(agent->device_key, sizeof agent->device_key, config->device_key);
     cz_copy(agent->name, sizeof agent->name, config->name);
+    /* agentVersion is the application's version (protocol section 8). A firmware that names none is
+       shown with the library's, as before sdkVersion existed. */
+    cz_copy(agent->app_version, sizeof agent->app_version, config->app_version != NULL && config->app_version[0] != '\0' ? config->app_version : CZ_VERSION);
     if (config->root_ca_pem != NULL) {
         size_t size = strlen(config->root_ca_pem) + 1;
         agent->root_ca = (char *)malloc(size);

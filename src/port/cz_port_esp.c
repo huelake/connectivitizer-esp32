@@ -10,9 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_netif.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_tls.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -144,9 +146,15 @@ void cz_conn_close(cz_conn *conn)
     free(conn);
 }
 
+uint64_t cz_millis64(void)
+{
+    /* Microseconds since the start, in 64 bits. The FreeRTOS tick count would wrap around after 49.7 days. */
+    return (uint64_t)esp_timer_get_time() / 1000u;
+}
+
 uint32_t cz_millis(void)
 {
-    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    return (uint32_t)cz_millis64();
 }
 
 void cz_sleep_ms(int milliseconds)
@@ -158,6 +166,12 @@ void cz_random(uint8_t *out, size_t size)
 {
     /* The hardware generator; it is a true random source while Wi-Fi or Bluetooth is running. */
     esp_fill_random(out, size);
+}
+
+size_t cz_free_heap(void)
+{
+    /* TLS buffers and sessions come from internal RAM, also on a board with PSRAM. */
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
 const char *cz_platform_name(void)

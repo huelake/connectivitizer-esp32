@@ -32,7 +32,7 @@
 
 class ConnectivitizerClass {
 public:
-    /** The API of your Connectivitizer installation. Only needed when it is not connectivitizer.com. */
+    /** The API the device talks to. */
     void setServer(const char *apiUrl);
 
     /**
@@ -80,8 +80,18 @@ public:
     /** Peer-to-peer connections are tried first and the relay is the fallback. false: always use the relay. */
     void setPeerToPeer(bool enabled);
 
+    /**
+     * true: when there is no memory for a new connection next to the running one, the running one ends and the new
+     * one gets in, instead of being refused (DEVICE_REJECTED). For a device used from one place at a time. Anyone the
+     * workspace's access rules let connect can then end the running session, even without the shared key. Off by default.
+     */
+    void setReplaceWhenFull(bool enabled);
+
     /** A certificate authority (PEM) for the connections to the platform, instead of the built-in ones. */
     void setRootCA(const char *pem);
+
+    /** The version of your firmware (at most 40 characters), shown in the web app next to the device. Without it the library's version is shown. */
+    void setAppVersion(const char *version);
 
 #if defined(ARDUINO)
     /** Prints what the library does (connected, session established, refused, ...) to e.g. Serial. */

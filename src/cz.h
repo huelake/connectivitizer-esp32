@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define CZ_VERSION "1.0.59"
+#define CZ_VERSION "1.1.5"
 
 /* Limits. They decide how much memory an agent uses; change them with compiler definitions. */
 #ifndef CZ_MAX_SERVICES
@@ -73,11 +73,20 @@ typedef struct {
     cz_service services[CZ_MAX_SERVICES];        /* unused entries have a NULL name */
     cz_link links[CZ_MAX_LINKS];                 /* unused entries have a NULL device */
     bool disable_peer_to_peer; /* true: always use the relay */
+    /*
+     * true: a new connection ends the oldest running one when the device has no memory for both, instead of
+     * being refused (DEVICE_REJECTED). For a device used from one place at a time, e.g. a camera that the
+     * phone should get even while a viewer on a computer is still open. The oldest one is ended before the
+     * newcomer has shown that it holds the shared key, so anyone the workspace's access rules let connect can
+     * end the running session; off by default. When there is memory for both, both run as before.
+     */
+    bool replace_when_full;
     const char *root_ca_pem;   /* certificate authority for the connections to the platform; NULL: the built-in ones (Let's Encrypt) */
     const char *platform;      /* shown in the web app, e.g. "esp32-c3"; NULL: detected */
     bool include_loopback;     /* offer 127.0.0.1 for peer-to-peer; only useful for tests on one machine */
     cz_log_fn log;             /* receives one line per noteworthy event; may be NULL */
     void *log_user;
+    const char *app_version;   /* the firmware's own version (at most 40 characters), shown in the web app; NULL: CZ_VERSION */
 } cz_config;
 
 typedef enum {

@@ -52,13 +52,22 @@ bool cz_conn_write(cz_conn *conn, const uint8_t *data, size_t size, int timeout_
 
 void cz_conn_close(cz_conn *conn);
 
-/* Milliseconds since some fixed moment; wraps around after 49 days. */
+/* Milliseconds since some fixed moment (the start, on an ESP32). 64 bits: it does not wrap around. */
+uint64_t cz_millis64(void);
+
+/*
+ * The low 32 bits of cz_millis64: they wrap around after 49.7 days. Only for measuring time that
+ * has passed, by unsigned subtraction ((uint32_t)(cz_millis() - since)); never as a point in time.
+ */
 uint32_t cz_millis(void);
 
 void cz_sleep_ms(int milliseconds);
 
 /* Cryptographically secure random bytes. */
 void cz_random(uint8_t *out, size_t size);
+
+/* Bytes of heap the library's connections and sessions are allocated from; SIZE_MAX where nobody counts (a PC). */
+size_t cz_free_heap(void);
 
 /* Plain sockets (local services, UDP): the calls that differ between systems. */
 bool cz_socket_set_nonblocking(int fd);

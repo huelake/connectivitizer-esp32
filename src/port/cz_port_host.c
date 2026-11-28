@@ -112,15 +112,42 @@ void cz_conn_close(cz_conn *conn)
     }
 }
 
-uint32_t cz_millis(void)
+/*
+ * CZ_CLOCK_START_MS (a compiler definition, for tests) starts the clock there instead of at the
+ * system's: e.g. 4294960000 lets cz_millis wrap around two hours after the start.
+ */
+#ifndef CZ_CLOCK_START_MS
+#define CZ_CLOCK_START_MS 0
+#endif
+
+static uint64_t cz_system_millis(void)
 {
 #if defined(_WIN32)
-    return (uint32_t)GetTickCount64();
+    return (uint64_t)GetTickCount64();
 #else
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint32_t)((uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 #endif
+}
+
+uint64_t cz_millis64(void)
+{
+#if CZ_CLOCK_START_MS != 0
+    static uint64_t first;
+    uint64_t now = cz_system_millis();
+    if (first == 0) {
+        first = now != 0 ? now : 1;
+    }
+    return (uint64_t)CZ_CLOCK_START_MS + (now - first);
+#else
+    return cz_system_millis();
+#endif
+}
+
+uint32_t cz_millis(void)
+{
+    return (uint32_t)cz_millis64();
 }
 
 void cz_sleep_ms(int milliseconds)
@@ -146,6 +173,11 @@ void cz_random(uint8_t *out, size_t size)
     }
     fclose(source);
 #endif
+}
+
+size_t cz_free_heap(void)
+{
+    return SIZE_MAX;
 }
 
 const char *cz_platform_name(void)

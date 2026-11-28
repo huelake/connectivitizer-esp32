@@ -13,6 +13,3 @@
 // 1: app and ESP32 talk directly when the networks allow it, and through the relay when not.
 // 0: always through the relay.
 #define PEER_TO_PEER 1
-
-// Only for a platform of your own. Leave it out for connectivitizer.com.
-// #define SERVER_URL "http://192.168.1.10:9021/api/connectivitizer"

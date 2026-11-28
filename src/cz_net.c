@@ -122,6 +122,15 @@ static const char *find_header(const char *head, const char *name, size_t *lengt
     return NULL;
 }
 
+/* Retry-After in seconds (the form with a date is not used by the platform), or 0. */
+static int retry_after(const char *head)
+{
+    size_t length = 0;
+    const char *value = find_header(head, "retry-after", &length);
+    long seconds = value != NULL ? strtol(value, NULL, 10) : 0;
+    return seconds > 0 && seconds < 86400 ? (int)seconds : 0;
+}
+
 /* Removes the framing of a chunked body in place. False when the body is incomplete or malformed. */
 static bool unchunk(char *body, int length)
 {
@@ -151,8 +160,11 @@ static bool unchunk(char *body, int length)
     }
 }
 
-int cz_http_request(const cz_url *url, const char *path_suffix, const char *body, const char *root_ca, char *response, size_t capacity)
+int cz_http_request(const cz_url *url, const char *path_suffix, const char *body, const char *root_ca, char *response, size_t capacity, int *retry_after_seconds)
 {
+    if (retry_after_seconds != NULL) {
+        *retry_after_seconds = 0;
+    }
     cz_conn *conn = cz_conn_open(url->host, url->port, url->secure, root_ca, CONNECT_TIMEOUT_MS);
     if (conn == NULL) {
         return -1;
@@ -180,6 +192,9 @@ int cz_http_request(const cz_url *url, const char *path_suffix, const char *body
     int used = read_head(conn, response, (int)capacity, &response_head, false);
     if (used > 0 && strncmp(response, "HTTP/1.", 7) == 0 && strlen(response) > 12) {
         status = atoi(response + 9);
+        if (retry_after_seconds != NULL) {
+            *retry_after_seconds = retry_after(response);
+        }
         size_t value_length = 0;
         const char *declared = find_header(response, "content-length", &value_length);
         long expected = declared != NULL ? strtol(declared, NULL, 10) : -1;
@@ -251,6 +266,8 @@ bool cz_ws_open(cz_ws *ws, const char *url_text, const char *headers, const char
             size_t value_length = 0;
             const char *named = find_header(buffer, "cz-error", &value_length);
             int status = atoi(buffer + 9);
+            ws->status = status;
+            ws->retry_after = retry_after(buffer);
             if (named != NULL && value_length < error_capacity) {
                 memcpy(error, named, value_length);
                 error[value_length] = '\0';

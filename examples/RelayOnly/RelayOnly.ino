@@ -6,7 +6,7 @@
   key below: the relay only forwards bytes it cannot read. This is the variant that works in
   every network. See the PeerToPeer example for direct connections.
 
-  What you need (https://connectivitizer.com, or your own installation):
+  What you need (https://connectivitizer.com):
     1. a device key   - Credentials > Create credential > Device key   -> DEVICE_KEY
     2. a shared key   - Credentials > Generate a shared key            -> SHARED_KEY, and the same key in your app
   No other library has to be installed.

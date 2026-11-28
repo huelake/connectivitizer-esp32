@@ -8,7 +8,7 @@
   networks, mobile data without IPv6) the connection falls back to the relay by itself. Either
   way it is encrypted end to end with the shared key below, and the app shows which path is in use.
 
-  What you need (https://connectivitizer.com, or your own installation):
+  What you need (https://connectivitizer.com):
     1. a device key   - Credentials > Create credential > Device key   -> DEVICE_KEY
     2. a shared key   - Credentials > Generate a shared key            -> SHARED_KEY, and the same key in your app
   No other library has to be installed.

@@ -175,9 +175,9 @@ bool cz_url_parse(const char *text, cz_url *out);
 /*
  * One HTTP request. `body` may be NULL (then it is a GET). The response body is written to
  * `response` and terminated; returns the HTTP status, or -1 when the server could not be reached.
- * If server_time is not NULL it receives the Date header as Unix time, or 0.
+ * If retry_after_seconds is not NULL it receives the response's Retry-After in seconds, or 0.
  */
-int cz_http_request(const cz_url *url, const char *path_suffix, const char *body, const char *root_ca, char *response, size_t capacity);
+int cz_http_request(const cz_url *url, const char *path_suffix, const char *body, const char *root_ca, char *response, size_t capacity, int *retry_after_seconds);
 
 typedef struct {
     cz_conn *conn;
@@ -192,11 +192,14 @@ typedef struct {
     char close_reason[40];
     uint8_t control[128]; /* payload of a control frame */
     int control_used;
+    int status;      /* after a refused cz_ws_open: the HTTP status of the answer, or 0 when there was none */
+    int retry_after; /* after a refused cz_ws_open: its Retry-After in seconds, or 0 */
 } cz_ws;
 
 /*
  * Opens a WebSocket. `headers` are complete header lines ("Name: value\r\n...") or NULL. On a
- * refusal `error` receives the code the server named (header Cz-Error) or a generic one.
+ * refusal `error` receives the code the server named (header Cz-Error) or a generic one, and
+ * ws->status and ws->retry_after what the server answered.
  */
 bool cz_ws_open(cz_ws *ws, const char *url, const char *headers, const char *root_ca, char *error, size_t error_capacity);
 

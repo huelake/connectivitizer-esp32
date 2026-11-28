@@ -155,6 +155,16 @@ void ConnectivitizerClass::setPeerToPeer(bool enabled)
     _config.disable_peer_to_peer = !enabled;
 }
 
+void ConnectivitizerClass::setReplaceWhenFull(bool enabled)
+{
+    _config.replace_when_full = enabled;
+}
+
+void ConnectivitizerClass::setAppVersion(const char *version)
+{
+    _config.app_version = version;
+}
+
 void ConnectivitizerClass::setRootCA(const char *pem)
 {
     _config.root_ca_pem = pem;

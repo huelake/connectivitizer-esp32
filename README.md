@@ -51,7 +51,7 @@ const state = await (await session.fetch('api', '/state')).json();
 |---|---|
 | `examples/RelayOnly` | Every connection goes through the relay. Works in every network. |
 | `examples/PeerToPeer` | App and ESP32 talk directly when the networks allow it, and fall back to the relay when not. |
-| `examples/platformio` | The same web server as a PlatformIO project, with Wi-Fi and keys in a file that is not committed, and a setting for a platform of your own. |
+| `examples/platformio` | The same web server as a PlatformIO project, with Wi-Fi and keys in a file that is not committed. |
 | `examples/esp-idf` | The same without Arduino, with `esp_http_server`. |
 | `examples/Link` | One ESP32 calls another: it reads `GET /state` of a second device every ten seconds, and is reachable itself. |
 
@@ -83,8 +83,8 @@ Two things are needed in the workspace: the device key must have *Its devices ma
 | `get(device, path, response)`, `post(device, path, body, response)` | An HTTP request to a linked device. Returns the HTTP status, or -1 when the device was not reached in time. |
 | `linkPort(device)`, `links()` | The port of a link, and how many sessions the ESP32 has open to other devices. |
 | `setPeerToPeer(false)` | Never connect directly; always use the relay. |
-| `setServer(url)` | The API of your own installation instead of connectivitizer.com. |
-| `setRootCA(pem)` | A certificate authority for the connections to the platform (see below). |
+| `setReplaceWhenFull(true)` | When there is no memory for a new connection next to the running one, end the running one instead of refusing the new one (`DEVICE_REJECTED`). For a device used from one place at a time; see *Sessions* below. ESP-IDF: `config.replace_when_full`. |
+| `setAppVersion(version)` | Your firmware's version, shown in the web app next to the device (`app_version` in `cz_config`). Without it the library's version is shown there. |
 | `setLog(Serial)` | Print what the library does. |
 | `begin(deviceKey, name)` | Start. Returns false when a setting is not valid. |
 | `connected()`, `sessions()`, `refused()`, `lastError()` | State, for a status LED or a display. |
@@ -97,11 +97,13 @@ Settings are made before `begin()`. The library runs in a task of its own; `loop
 - **Peer to peer** uses UDP: within the same Wi-Fi by the local address, across the internet by hole punching through the routers, and over IPv6 where the router hands out IPv6 addresses. That last one is what makes a phone on mobile data reach the device directly, since mobile IPv4 goes through the carrier's NAT. The library switches IPv6 on for the Wi-Fi (or Ethernet) interface itself when it connects; a sketch does not have to call `WiFi.enableIPv6()`. With `setLog(Serial)` every session logs the addresses both sides offered, and either the address the app was reached at or why the session went through the relay; [the troubleshooting guide](https://connectivitizer.com/guides/troubleshooting.md) explains the lines.
 - **Services are TCP ports.** Whatever serves the port works unchanged: the core's `WebServer`, ESPAsyncWebServer, `esp_http_server`, WebSockets included. The service sees an ordinary local connection.
 - **Encryption** between app and device is the Noise handshake `NNpsk0` (X25519, ChaCha20-Poly1305, SHA-256) with your shared key; each connection agrees on fresh keys. The relay forwards ciphertext. Connectivitizer never receives the shared key.
-- **Connections to the platform** use the TLS of the board package (`esp_tls`) and trust the two Let's Encrypt root certificates that are compiled in (`src/port/cz_roots.h`). An installation with a certificate from another authority passes that authority's certificate with `setRootCA()`.
-- **Sessions:** one app at a time by default; a new connection replaces the old one. Set `-DCZ_MAX_SESSIONS=2` to allow more. Six simultaneous requests per session (`CZ_MAX_STREAMS`). Each link has a session of its own while it is in use; those are not replaced by apps that connect.
-- **Memory:** an idle device holds one TLS connection to the platform and about 9 KB besides. A session adds about 10 KB. Through the relay it also holds a second TLS connection; peer to peer it holds KCP buffers instead (at most about 50 KB under load, `CZ_KCP_WINDOW`). With the board packages' fixed TLS buffers one TLS connection is roughly 40 KB. A session the ESP32 opens for a link costs the same as one opened to it. These figures are estimates; check `ESP.getFreeHeap()` on your board.
+- **Connections to the platform** use the TLS of the board package (`esp_tls`) and trust the two Let's Encrypt root certificates that are compiled in (`src/port/cz_roots.h`).
+- **Sessions:** one app at a time by default; a new connection replaces the old one once its end-to-end handshake has shown that it holds a shared key. Until then both run side by side (for a few seconds), so a caller without the key cannot end the session of one who has it. With less than 72 KB of free heap next to a running session (`CZ_SESSION_HEAP`) a new connection is refused instead (`DEVICE_REJECTED`), unless `setReplaceWhenFull(true)`: then the running session ends at once to make room. That happens before the newcomer has shown that it holds the key, so anyone the workspace's access rules let connect can end the running session; leave it off where that matters. Set `-DCZ_MAX_SESSIONS=2` to allow more. Six simultaneous requests per session (`CZ_MAX_STREAMS`). Each link has a session of its own while it is in use; those are not replaced by apps that connect.
+- **Memory:** an idle device holds one TLS connection to the platform and about 9 KB besides. A session adds about 10 KB. Through the relay it also holds a second TLS connection; peer to peer it holds KCP buffers instead (at most about 50 KB under load, `CZ_KCP_WINDOW`). With the board packages' fixed TLS buffers one TLS connection is roughly 40 KB. These figures are estimates. Measured on an ESP32-S3 (Arduino core 2.0.17, a web server and one link): 207 KB free while online and idle; a session the ESP32 opened costs about 21 KB peer to peer and about 65 KB through the relay; with an app connected through the relay at the same time the lowest free heap was 67 KB. After the sessions ended the free heap was back at 205 KB. Check `ESP.getFreeHeap()` on your board.
 - **Flash:** the sketch of the example is about 970 KB on an ESP32, most of which is Wi-Fi and TLS from the board package.
-- **Time:** the device takes the time from the platform; no NTP is needed.
+- **Time:** the device takes the time from the platform; no NTP is needed. It keeps it on a 64-bit clock, so it does not wrap around after 49.7 days of uptime.
+- **Reconnecting:** after a refusal or a lost connection the device waits a random time from a back-off that doubles up to 5 minutes, longer when the platform asks for it (`Retry-After`); a device that has been online waits 1 to 5 s first. It stops only when the platform withdrew its key. Running sessions are not ended when the connection to the platform is lost: sessions opened to the device run on, and those it opened (links) renew their lease and report on the new connection. A request the platform answers with `RATE_LIMITED` is made again only after the `retryAfter` it names.
+- **Grant keys:** the device keeps at most three. It forgets those the platform's `welcome` does not name (`grantKeys`) and those a newly fetched key document no longer lists, and fetches the document when it meets an unknown key id, at most once in 30 s (longer when the platform answers `429` with `Retry-After`).
 
 ## Chips and board packages
 
@@ -110,7 +112,7 @@ Settings are made before `begin()`. The library runs in a task of its own; `loop
 | ESP32, ESP32-S2, ESP32-S3, ESP32-C3 with Arduino core 2.0.17 | Both Arduino examples compile (PlatformIO `espressif32` 6.12.0). |
 | ESP32, ESP32-S2, ESP32-C2, ESP32-C5, ESP32-C6, ESP32-C61 with ESP-IDF 5.5 | The library as a component and `examples/esp-idf` compile and link (`espressif/idf:release-v5.5`). |
 | The protocol code itself | Runs on a PC (`host/`) against the control plane and the relay, with the .NET library and the TypeScript SDK as the calling side, through the relay and peer to peer. |
-| Calling another device (`link`) | The protocol code runs on a PC (`host/`) as the calling side against a .NET device and against itself, through the relay and peer to peer, with lease renewal and revocation. `examples/Link` compiles for ESP32, S2, S3 and C3 (Arduino core 2.0.17). On an ESP32-S3 only the port on the loopback address was tried, not a session. |
+| Calling another device (`link`) | The protocol code runs on a PC (`host/`) as the calling side against a .NET device and against itself, through the relay and peer to peer, with lease renewal and revocation. `examples/Link` compiles for ESP32, S2, S3 and C3 (Arduino core 2.0.17). On an ESP32-S3 a sketch with one link ran against a .NET device on the sandbox platform: peer to peer and through the relay, called by an app at the same time, closed after 30 idle seconds and opened again, and ended with `SESSION_REVOKED` when the right was taken from the device key. The first request took 4 s peer to peer and 6 s through the relay, because it opens the session; later ones 0.1 to 0.25 s. The other chips and a link between two ESP32s have not run on hardware. |
 | Arduino core 3.x (needed for ESP32-C5 and -C6 with Arduino) | Not compiled. It is built on ESP-IDF 5, for which the library compiles. |
 | ESP32-C2, -C61 | ESP-IDF only: there is no Arduino core for them. The C2 has little memory for two TLS connections. |
 | On a chip | Run on an ESP32-S3 with ESP-IDF 5.5. |
@@ -129,11 +131,13 @@ Settings are made before `begin()`. The library runs in a task of its own; `loop
 
 ```
 cz_host selftest        # checks the cryptography against published test vectors
-cz_host                 # runs a device; configuration through CZ_API_URL, CZ_DEVICE_KEY, CZ_DEVICE_NAME, CZ_SHARED_KEY, CZ_TARGET
-                        # CZ_LINK=<device>/<service>=<port> adds a link to another device
 ```
 
-The PC build speaks plain `http://`/`ws://` to the platform, so it runs a device only against an installation of your own that offers that.
+`host/test/` checks the agent's behaviour against a scripted platform with a fake clock: reconnecting as protocol section 8.1 says, the clock across the 2³² ms wrap (49.7 days), a new caller replacing a running session only after its handshake, the grant keys fetched for a renewal with an unknown `kid` and forgotten when `welcome` no longer names them, `RATE_LIMITED`, and sessions that outlive a lost connection to the platform. It runs in Docker, with AddressSanitizer and UndefinedBehaviorSanitizer:
+
+```
+docker run --rm -v "$PWD":/czlib:ro -v "$PWD/host/test":/t gcc:13 sh /t/build.sh
+```
 
 ## Third-party source in this library
 

@@ -10,8 +10,7 @@
  *   X2  69:72:9B:8E:15:A8:6E:FC:17:7A:57:AF:B7:17:1D:FC:64:AD:D2:8C:2F:CA:8C:F1:50:7E:34:45:3C:CB:14:70
  *
  * They are compiled in rather than taken from the board package, because the board packages
- * differ in whether and how they ship a certificate bundle. An installation whose certificate
- * comes from another authority passes that authority's certificate instead.
+ * differ in whether and how they ship a certificate bundle.
  */
 #ifndef CZ_ROOTS_H
 #define CZ_ROOTS_H
