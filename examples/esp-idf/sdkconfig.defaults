@@ -1,2 +1,7 @@
-# Wi-Fi, TLS and an HTTP server together are a little over 1 MB on the newer chips: use the 1.5 MB app partition.
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Two app slots of 1.875 MB (partitions.csv): Wi-Fi, TLS and an HTTP server are a little over 1 MB,
+# and a new firmware goes into the free slot while the running one keeps working.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# A new firmware that crashes or does not get online goes back to the one before (cz_update.h).
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

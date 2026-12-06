@@ -63,6 +63,7 @@ void setup() {
   Connectivitizer.setSharedKey(SHARED_KEY);
   Connectivitizer.setPeerToPeer(PEER_TO_PEER);
   Connectivitizer.expose("api", 80);   // the web server above, under the name "api"
+  Connectivitizer.enableUpdates("1.0.0");  // new firmware from the Connectivitizer app; change the version with each build
   if (!Connectivitizer.begin(DEVICE_KEY, DEVICE_NAME)) {
     Serial.println("Connectivitizer: check DEVICE_KEY, DEVICE_NAME and SHARED_KEY");
   }

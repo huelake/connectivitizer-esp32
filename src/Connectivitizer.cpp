@@ -11,6 +11,9 @@
 #include "lwip/sockets.h"
 #endif
 
+#include "esp_ota_ops.h"
+#include "sdkconfig.h"
+
 /* The TLS handshakes with the platform run on this task; they are what needs the stack. */
 #ifndef CZ_TASK_STACK
 #define CZ_TASK_STACK 16384
@@ -20,6 +23,18 @@
 #endif
 
 ConnectivitizerClass Connectivitizer;
+
+#if defined(ARDUINO) && defined(CONFIG_APP_ROLLBACK_ENABLE)
+/*
+ * The Arduino core keeps a new firmware the moment it starts, unless this says otherwise. Here the
+ * library decides, in begin(): with enableUpdates() once the device is online (cz_update.c), else
+ * at once, as the core would.
+ */
+extern "C" bool verifyRollbackLater()
+{
+    return true;
+}
+#endif
 
 static void cz_task(void *argument)
 {
@@ -165,6 +180,12 @@ void ConnectivitizerClass::setAppVersion(const char *version)
     _config.app_version = version;
 }
 
+void ConnectivitizerClass::enableUpdates(const char *version)
+{
+    _updates = true;
+    _updateVersion = version;
+}
+
 void ConnectivitizerClass::setRootCA(const char *pem)
 {
     _config.root_ca_pem = pem;
@@ -190,9 +211,24 @@ bool ConnectivitizerClass::begin(const char *deviceKey, const char *name)
     }
     _config.device_key = deviceKey;
     _config.name = name;
+    if (!_updates) {
+        /* a firmware that came some other way (a cable, another updater) is kept, as without this library */
+        esp_ota_img_states_t state;
+        if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
+            esp_ota_mark_app_valid_cancel_rollback();
+        }
+    } else if (!cz_update_add(&_config, _updateVersion)) {
+        if (_config.log != nullptr) {
+            _config.log("update: no service left for \"update\" (at most 4 services)", _config.log_user);
+        }
+        return false;
+    }
     _agent = cz_agent_create(&_config);
     if (_agent == nullptr) {
         return false;
+    }
+    if (_updates) {
+        cz_update_start(_agent);
     }
     TaskHandle_t task = nullptr;
     if (xTaskCreate(cz_task, "connectivitizer", CZ_TASK_STACK, _agent, CZ_TASK_PRIORITY, &task) != pdPASS) {
@@ -208,6 +244,9 @@ void ConnectivitizerClass::end()
 {
     if (_agent == nullptr) {
         return;
+    }
+    if (_updates) {
+        cz_update_stop();
     }
     cz_agent_stop(_agent);
     /* The task notices within one pass of its loop; connecting can take a few seconds longer. */

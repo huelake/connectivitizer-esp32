@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define CZ_VERSION "1.1.5"
+#define CZ_VERSION "1.3.13"
 
 /* Limits. They decide how much memory an agent uses; change them with compiler definitions. */
 #ifndef CZ_MAX_SERVICES

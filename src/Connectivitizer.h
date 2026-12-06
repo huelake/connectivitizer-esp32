@@ -18,11 +18,16 @@
  *
  * The other device's service is then at 127.0.0.1:8081 on this device, for any library that
  * speaks TCP. The device key needs "Its devices may open sessions to other devices".
+ *
+ * New firmware can be installed from the Connectivitizer app, from anywhere:
+ *
+ *   Connectivitizer.enableUpdates("1.4.0");              // before begin(); the firmware's version
  */
 #ifndef CONNECTIVITIZER_H
 #define CONNECTIVITIZER_H
 
 #include "cz.h"
+#include "cz_update.h"
 
 #ifdef __cplusplus
 
@@ -93,6 +98,20 @@ public:
     /** The version of your firmware (at most 40 characters), shown in the web app next to the device. Without it the library's version is shown. */
     void setAppVersion(const char *version);
 
+    /**
+     * Lets the Connectivitizer app install a new firmware on this device (its "Update firmware"
+     * button), through the same end-to-end encrypted session as everything else: only an app that
+     * holds the shared key can do it, and nobody in the local network. `version` is this
+     * firmware's version, shown in the app and the web app. Call it before begin(); it takes one
+     * of the 4 services (the service "update").
+     *
+     * A new firmware is on trial after the restart: it is kept once it is online, and if it
+     * crashes or does not get online within 5 minutes, the device goes back to the one before by
+     * itself. Every firmware installed this way should call enableUpdates() too, or the next
+     * update needs the cable. Needs a partition scheme with two app slots (the Arduino default).
+     */
+    void enableUpdates(const char *version = nullptr);
+
 #if defined(ARDUINO)
     /** Prints what the library does (connected, session established, refused, ...) to e.g. Serial. */
     void setLog(Print &out);
@@ -131,6 +150,8 @@ private:
     int _keys = 0;
     int _services = 0;
     int _links = 0;
+    bool _updates = false;
+    const char *_updateVersion = nullptr;
 #if defined(ARDUINO)
     int request(const char *method, const char *device, const char *path, const String *body, const char *contentType, String &response, uint32_t timeoutMs);
 #endif

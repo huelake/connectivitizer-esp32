@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firmware update</title>
+<style>
+  :root { --bg: #0f172a; --card: #1e293b; --line: #334155; --text: #e2e8f0; --muted: #94a3b8; --tint: #2dd4bf; --good: #4ade80; --warn: #fbbf24; --bad: #f87171; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px 16px 40px; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, -apple-system, sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  .version { font-size: 34px; font-weight: 700; letter-spacing: -0.5px; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; margin-left: 8px; vertical-align: middle; }
+  .badge.good { background: #14532d; color: var(--good); }
+  .badge.warn { background: #78350f; color: var(--warn); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 14px 0 0; font-size: 14px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  .pick { display: block; border: 2px dashed var(--line); border-radius: 12px; padding: 22px 12px; text-align: center; color: var(--muted); cursor: pointer; }
+  .pick b { color: var(--tint); }
+  .pick input { display: none; }
+  .file { margin-top: 12px; font-size: 14px; word-break: break-all; }
+  button { width: 100%; margin-top: 14px; padding: 14px; border: 0; border-radius: 12px; font: inherit; font-weight: 600; background: var(--tint); color: #042f2e; }
+  button:disabled { opacity: 0.4; }
+  button.quiet { background: transparent; color: var(--muted); border: 1px solid var(--line); font-weight: 500; }
+  .bar { height: 10px; background: var(--line); border-radius: 999px; overflow: hidden; margin-top: 14px; }
+  .bar div { height: 100%; width: 0; background: var(--tint); transition: width 0.2s; }
+  .msg { margin-top: 12px; font-size: 14px; min-height: 1.4em; }
+  .msg.bad { color: var(--bad); } .msg.good { color: var(--good); } .msg.warn { color: var(--warn); }
+</style>
+</head>
+<body>
+  <h1>Firmware update</h1>
+  <p class="sub" id="device">…</p>
+
+  <div class="card">
+    <div><span class="version" id="version">…</span><span class="badge" id="trial" hidden></span></div>
+    <dl>
+      <dt>Chip</dt><dd id="chip">…</dd>
+      <dt>Running from</dt><dd id="slot">…</dd>
+      <dt>Room for a new firmware</dt><dd id="room">…</dd>
+      <dt>Free memory</dt><dd id="heap">…</dd>
+      <dt>Running for</dt><dd id="uptime">…</dd>
+    </dl>
+  </div>
+
+  <div class="card">
+    <label class="pick"><input id="file" type="file" accept=".bin,application/octet-stream"><b>Choose a firmware file</b><br>the <code>firmware.bin</code> of your build</label>
+    <div class="file" id="chosen" hidden></div>
+    <div class="bar" id="bar" hidden><div id="fill"></div></div>
+    <div class="msg" id="msg"></div>
+    <button id="install" disabled>Install</button>
+    <button id="rollback" class="quiet" hidden>Go back to the previous firmware</button>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const PIECE = 32 * 1024;
+// The chip a firmware is built for, as the image header names it (offset 12).
+const CHIPS = { 0: 'ESP32', 2: 'ESP32-S2', 5: 'ESP32-C3', 9: 'ESP32-S3', 12: 'ESP32-C2', 13: 'ESP32-C6', 16: 'ESP32-H2', 23: 'ESP32-C5' };
+let state = null, file = null, busy = false;
+
+const kb = (n) => n >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : Math.round(n / 1024) + ' KB';
+const say = (text, kind) => { $('msg').textContent = text; $('msg').className = 'msg ' + (kind || ''); };
+
+function duration(s) {
+  if (s < 60) return s + ' s';
+  if (s < 3600) return Math.floor(s / 60) + ' min';
+  return Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min';
+}
+
+function show(s) {
+  state = s;
+  const d = window.connectivitizer?.device;
+  $('device').textContent = d ? d.title + ' · ' + (d.path === 'direct' ? 'connected directly' : 'connected through the relay') : 'Install a new firmware over Connectivitizer';
+  $('version').textContent = s.version;
+  $('trial').hidden = !s.trial;
+  $('trial').textContent = 'on trial';
+  $('trial').className = 'badge warn';
+  $('chip').textContent = CHIPS[s.chipId] || 'chip ' + s.chipId;
+  $('slot').textContent = s.running;
+  $('room').textContent = kb(s.slotBytes);
+  $('heap').textContent = kb(s.freeHeap);
+  $('uptime').textContent = duration(s.uptime);
+  $('rollback').hidden = !s.canRollBack || busy;
+  check();
+}
+
+async function call(path, init) {
+  const response = await fetch(path, init);
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(body.error || 'The device answered ' + response.status + '.'), { body });
+  return body;
+}
+
+const refresh = () => call('/state').then(show).catch(() => {});
+
+// Reads the image header, so that a wrong file is caught before anything is sent.
+async function check() {
+  if (busy) return;
+  $('install').disabled = true;
+  if (state && state.slotBytes === 0) return say('This firmware cannot be updated over the air: its partition table has one app slot. Flash it once with the cable using a partition scheme with two (OTA), the Arduino default.', 'warn');
+  if (!file || !state) return;
+  $('chosen').hidden = false;
+  $('chosen').textContent = file.name + ' · ' + kb(file.size);
+  const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const chip = head[12] | (head[13] << 8);
+  if (head[0] !== 0xe9) return say('This is not an ESP32 firmware: use the firmware.bin of the build, not the merged image or the bootloader.', 'bad');
+  if (chip !== state.chipId) return say('This firmware is built for the ' + (CHIPS[chip] || 'chip ' + chip) + ', the device is an ' + (CHIPS[state.chipId] || 'chip ' + state.chipId) + '.', 'bad');
+  if (file.size > state.slotBytes) return say('The firmware is ' + kb(file.size) + ', the free slot holds ' + kb(state.slotBytes) + '.', 'bad');
+  say('Ready to install.');
+  $('install').disabled = false;
+}
+
+$('file').onchange = () => { file = $('file').files[0] || null; check(); };
+
+$('install').onclick = async () => {
+  busy = true;
+  $('install').disabled = true;
+  $('rollback').hidden = true;
+  $('bar').hidden = false;
+  const started = Date.now();
+  try {
+    await call('/update/begin?size=' + file.size, { method: 'POST' });
+    let offset = 0, failures = 0;
+    while (offset < file.size) {
+      const piece = file.slice(offset, Math.min(offset + PIECE, file.size));
+      try {
+        const s = await call('/update/piece', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Offset': String(offset) }, body: piece });
+        offset = s.update.received;
+        failures = 0;
+      } catch (error) {
+        // A piece that got lost on the way: ask the device how far it got and go on from there.
+        if (++failures > 5) throw error;
+        await new Promise((done) => setTimeout(done, 1000 * failures));
+        const s = await call('/state');
+        if (!s.update.receiving) throw new Error(s.update.error || 'The device stopped the update.');
+        offset = s.update.received;
+      }
+      const seconds = (Date.now() - started) / 1000;
+      $('fill').style.width = (100 * offset / file.size) + '%';
+      say('Sending… ' + kb(offset) + ' of ' + kb(file.size) + ' · ' + kb(offset / seconds) + '/s');
+    }
+    await call('/update/finish', { method: 'POST' });
+    say('Installed in ' + Math.round((Date.now() - started) / 1000) + ' s. The device restarts with it' + (state.rollbackProtected ? ' and keeps it once it is back online; if it is not, it goes back to this firmware by itself.' : '.'), 'good');
+    awaitRestart(state.version);
+  } catch (error) {
+    call('/update/abort', { method: 'POST' }).catch(() => {});
+    say('The update failed: ' + error.message + ' The running firmware stays.', 'bad');
+    busy = false;
+    check();
+  }
+};
+
+let rollbackAsked = 0;
+$('rollback').onclick = async () => {
+  // Asked twice instead of confirm(), which not every app's web view shows.
+  if (Date.now() - rollbackAsked > 5000) {
+    rollbackAsked = Date.now();
+    $('rollback').textContent = 'Tap again to restart with the previous firmware';
+    setTimeout(() => { $('rollback').textContent = 'Go back to the previous firmware'; }, 5000);
+    return;
+  }
+  busy = true;
+  $('rollback').hidden = true;
+  try {
+    await call('/update/rollback', { method: 'POST' });
+    say('The device restarts with the previous firmware.', 'good');
+    awaitRestart(state.version);
+  } catch (error) {
+    busy = false;
+    say(error.message, 'bad');
+  }
+};
+
+// The session ends with the restart. If the app reconnects, show the new version; if not, say so.
+function awaitRestart(before) {
+  const until = Date.now() + 120000;
+  const poll = async () => {
+    try {
+      const s = await call('/state');
+      if (s.uptime < 120 && s.version !== before) { busy = false; show(s); return say('Now running ' + s.version + '.', 'good'); }
+      if (s.uptime < 120) { busy = false; show(s); return say('The device restarted with ' + s.version + '.', 'warn'); }
+    } catch (error) {}
+    if (Date.now() < until) setTimeout(poll, 3000);
+    else say('The device is restarting. Open it again in a minute to see the version it runs.', 'warn');
+  };
+  setTimeout(poll, 5000);
+}
+
+refresh();
+setInterval(() => { if (!busy) refresh(); }, 5000);
+</script>
+</body>
+</html>

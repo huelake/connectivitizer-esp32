@@ -73,6 +73,22 @@ After `link`, the other device's service is at `127.0.0.1:8081` on the ESP32. `g
 
 Two things are needed in the workspace: the device key must have *Its devices may open sessions to other devices* switched on (where the key is created or edited; without it the log says `FORBIDDEN`), and both devices hold the same shared key, or the other device's key is passed as the fourth argument of `link`.
 
+## Firmware updates from the app
+
+Put this line into every project, before `begin()`:
+
+```cpp
+Connectivitizer.enableUpdates("1.4.0");   // this firmware's version; change it with each build
+```
+
+The device can then take a new firmware from anywhere: in the Connectivitizer app, *Update firmware* in the device's menu, and choose the `firmware.bin` of the build. It goes through the same end-to-end encrypted session as everything else, so only an app that holds the shared key can update the device; the update service answers nothing from the local network. With ESP-IDF: `cz_update_add(&config, "1.4.0")` before `cz_agent_create`, `cz_update_start(agent)` after it (`cz_update.h`).
+
+- The new firmware is written to the free app slot while the running one keeps working, and checked as a whole (complete, undamaged, built for this chip) before the device restarts with it.
+- After the restart it is on trial: it is kept once it is online. If it crashes or is not online within 5 minutes (`CZ_UPDATE_TRIAL_SECONDS`), the device goes back to the firmware before it by itself.
+- Every firmware installed this way should call `enableUpdates()` too, or the next update needs the cable.
+- It needs a partition table with two app slots: the Arduino default has them (two of 1.25 MB on a 4 MB board), *Huge APP* and *No OTA* do not. With ESP-IDF, `examples/esp-idf` has a `partitions.csv` with two slots of 1.875 MB and `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`, which the trial needs.
+- It costs one of the 4 services (`update`) and about 30 KB of flash.
+
 ## Reference
 
 | Call | Meaning |
@@ -85,6 +101,7 @@ Two things are needed in the workspace: the device key must have *Its devices ma
 | `setPeerToPeer(false)` | Never connect directly; always use the relay. |
 | `setReplaceWhenFull(true)` | When there is no memory for a new connection next to the running one, end the running one instead of refusing the new one (`DEVICE_REJECTED`). For a device used from one place at a time; see *Sessions* below. ESP-IDF: `config.replace_when_full`. |
 | `setAppVersion(version)` | Your firmware's version, shown in the web app next to the device (`app_version` in `cz_config`). Without it the library's version is shown there. |
+| `enableUpdates(version)` | New firmware from the Connectivitizer app; see *Firmware updates from the app* above. Before `begin()`. |
 | `setLog(Serial)` | Print what the library does. |
 | `begin(deviceKey, name)` | Start. Returns false when a setting is not valid. |
 | `connected()`, `sessions()`, `refused()`, `lastError()` | State, for a status LED or a display. |

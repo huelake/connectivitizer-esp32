@@ -37,6 +37,7 @@ void setup() {
   Connectivitizer.setLog(Serial);
   Connectivitizer.setSharedKey(SHARED_KEY);
   Connectivitizer.expose("api", 80);
+  Connectivitizer.enableUpdates("1.0.0");  // new firmware from the Connectivitizer app; change the version with each build
   // The service "api" of the other device, on port 8081 of this one.
   Connectivitizer.link(OTHER_DEVICE, "api", 8081);
   Connectivitizer.begin(DEVICE_KEY, DEVICE_NAME);

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "cz.h"
+#include "cz_update.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -86,12 +87,15 @@ void app_main(void)
     config.services[0].port = 80;
     config.services[0].protocol = "http";
     config.log = log_line;
+    /* New firmware from the Connectivitizer app: the service "update"; change the version with each build. */
+    cz_update_add(&config, "1.0.0");
 
     cz_agent *agent = cz_agent_create(&config);
     if (agent == NULL) {
         ESP_LOGE(TAG, "check DEVICE_KEY, DEVICE_NAME and SHARED_KEY");
         return;
     }
+    cz_update_start(agent);
     /* The TLS handshakes with the platform run on this task; they are what needs the stack. */
     xTaskCreate(connectivitizer_task, "connectivitizer", 16384, agent, 5, NULL);
 }
