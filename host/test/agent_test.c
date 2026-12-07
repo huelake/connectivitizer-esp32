@@ -29,6 +29,9 @@ static int fake_select(int count, fd_set *readable, fd_set *writable, fd_set *fa
 #include "cz_agent.c"
 
 #include "vendor/uECC.h"
+/* The control plane's side of ML-DSA: a build of mldsa-native that signs (test_mldsa_config.h). */
+#define MLD_CONFIG_FILE "test_mldsa_config.h"
+#include "vendor/mldsa_native.h"
 
 /* ---- checks ----------------------------------------------------------------------------- */
 
@@ -101,7 +104,7 @@ static int login_requests;
 static int jwks_requests;
 static int jwks_status = 200;
 static int jwks_retry_after;
-static char jwks_document[2048];
+static char jwks_document[8192];
 static char login_ok[256];
 static char last_login_body[1024];
 
@@ -138,7 +141,7 @@ int cz_http_request(const cz_url *url, const char *path_suffix, const char *body
 /* ---- the platform: WebSockets ---------------------------------------------------------------- */
 
 typedef struct {
-    uint8_t data[4200];
+    uint8_t data[8400]; /* a signaling message of up to 8,191 bytes (protocol section 12) */
     int length;
     int offset;
     bool text;
@@ -360,7 +363,22 @@ static void forget_log(void)
 
 /* ---- grants ------------------------------------------------------------------------------- */
 
+/* The two signing keys of the tests: P-256 (private, public x || y) and ML-DSA-44 each. */
 static uint8_t signer1[32], public1[64], signer2[32], public2[64];
+static uint8_t ml_signer1[MLDSA44_SECRETKEYBYTES], ml_public1[MLDSA44_PUBLICKEYBYTES];
+static uint8_t ml_signer2[MLDSA44_SECRETKEYBYTES], ml_public2[MLDSA44_PUBLICKEYBYTES];
+#define JWK_SIZE 2200 /* one HYBRID key in a JWKS document */
+
+/* The ML-DSA key that goes with a P-256 key of the tests. */
+static const uint8_t *ml_signer_of(const uint8_t *signer)
+{
+    return signer == signer1 ? ml_signer1 : ml_signer2;
+}
+
+static const uint8_t *ml_public_of(const uint8_t *public_key)
+{
+    return public_key == public1 ? ml_public1 : ml_public2;
+}
 
 static int rng_for_uecc(uint8_t *dest, unsigned size)
 {
@@ -383,28 +401,35 @@ static void base64url(const uint8_t *data, size_t size, char *out, size_t capaci
 
 static void jwk(char *out, size_t capacity, const char *kid, const uint8_t *public_key)
 {
-    char x[64], y[64];
+    char x[64], y[64], pub[1800];
     base64url(public_key, 32, x, sizeof x);
     base64url(public_key + 32, 32, y, sizeof y);
-    snprintf(out, capacity, "{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"%s\",\"use\":\"sig\",\"alg\":\"ES256\",\"x\":\"%s\",\"y\":\"%s\"}", kid, x, y);
+    base64url(ml_public_of(public_key), MLDSA44_PUBLICKEYBYTES, pub, sizeof pub);
+    snprintf(out, capacity, "{\"kty\":\"HYBRID\",\"alg\":\"ML-DSA-44+ES256\",\"crv\":\"P-256\",\"kid\":\"%s\",\"use\":\"sig\",\"x\":\"%s\",\"y\":\"%s\",\"pub\":\"%s\"}",
+             kid, x, y, pub);
 }
 
 static char *make_grant(const char *kid, const uint8_t *signer, const char *sid, const char *initiator, int64_t issued, int lease)
 {
-    char header[128], payload[700], h64[200], p64[1000], s64[100];
-    snprintf(header, sizeof header, "{\"alg\":\"ES256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
+    char header[128], payload[700], h64[200], p64[1000], s64[3400];
+    snprintf(header, sizeof header, "{\"alg\":\"ML-DSA-44+ES256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
     snprintf(payload, sizeof payload,
              "{\"aud\":[\"cz-agent\",\"cz-relay\"],\"jti\":\"%s\",\"ws\":\"w1\",\"ini\":{\"type\":\"app\",\"id\":\"%s\"},\"dev\":{\"id\":\"dev1\"},"
              "\"iat\":%lld,\"exp\":%lld,\"lease\":%d,\"svc\":[\"api\"],\"modes\":[\"e2e-relay\"],\"e2e\":\"shared-key\",\"relay\":\"wss://relay.test/v1/relay\"}",
              sid, initiator, (long long)issued, (long long)(issued + 60), lease);
     base64url((const uint8_t *)header, strlen(header), h64, sizeof h64);
     base64url((const uint8_t *)payload, strlen(payload), p64, sizeof p64);
-    char *token = (char *)malloc(2048);
-    snprintf(token, 2048, "%s.%s", h64, p64);
-    uint8_t digest[32], signature[64];
+    char *token = (char *)malloc(6144);
+    snprintf(token, 6144, "%s.%s", h64, p64);
+    /* The hybrid signature (protocol section 2): ML-DSA-44 with its context, then ES256, over the same input. */
+    static const uint8_t context[] = { 'c', 'z', '-', 'j', 'w', 's', '-', 'v', '1' };
+    uint8_t digest[32], signature[MLDSA44_BYTES + 64];
+    if (test_mldsa44_signature(signature, (const uint8_t *)token, strlen(token), context, sizeof context, ml_signer_of(signer)) != 0) {
+        abort();
+    }
     cz_sha256(token, strlen(token), digest);
-    uECC_sign(signer, digest, 32, signature, uECC_secp256r1());
-    base64url(signature, 64, s64, sizeof s64);
+    uECC_sign(signer, digest, 32, signature + MLDSA44_BYTES, uECC_secp256r1());
+    base64url(signature, sizeof signature, s64, sizeof s64);
     strcat(token, ".");
     strcat(token, s64);
     return token;
@@ -450,7 +475,7 @@ static void poll_a_little(cz_agent *agent)
 
 static void offer(cz_agent *agent, app *a, const char *sid, const char *initiator, const char *kid, const uint8_t *signer)
 {
-    char message[3000];
+    char message[8000];
     cz_copy(a->sid, sizeof a->sid, sid);
     a->token = make_grant(kid, signer, sid, initiator, agent_now(agent), 300);
     snprintf(message, sizeof message, "{\"t\":\"connect.offer\",\"d\":{\"sid\":\"%s\",\"grant\":\"%s\",\"peer\":{\"type\":\"app\",\"id\":\"%s\",\"name\":\"%s\",\"caps\":[\"mux.yamux\"]}}}",
@@ -468,16 +493,19 @@ static bool app_handshake(cz_agent *agent, app *a, const uint8_t *key)
     uint8_t digest[32];
     cz_sha256(a->token, strlen(a->token), digest);
     cz_hex(digest, 32, hash);
-    int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/1|%s|%s", a->sid, hash);
+    int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/2|%s|%s", a->sid, hash);
     push_text(a->relay, "{\"t\":\"paired\"}");
     poll_a_little(agent);
 
-    cz_noise_handshake hs;
-    uint8_t ephemeral[32], message[2 + CZ_HANDSHAKE_SIZE];
+    static cz_noise_handshake hs;
+    uint8_t ephemeral[32], kem_seed[CZ_KEM_SEED_SIZE], message[2 + CZ_HANDSHAKE_FIRST_SIZE];
     cz_random(ephemeral, sizeof ephemeral);
-    cz_noise_initiate(&hs, (const uint8_t *)prologue, (size_t)prologue_size, key, ephemeral, NULL, 0, message + 2);
-    message[0] = 0;
-    message[1] = CZ_HANDSHAKE_SIZE;
+    cz_random(kem_seed, sizeof kem_seed);
+    if (!cz_noise_initiate(&hs, (const uint8_t *)prologue, (size_t)prologue_size, key, ephemeral, kem_seed, NULL, 0, message + 2)) {
+        return false;
+    }
+    message[0] = (uint8_t)(CZ_HANDSHAKE_FIRST_SIZE >> 8);
+    message[1] = (uint8_t)CZ_HANDSHAKE_FIRST_SIZE;
     int sent_before = a->relay->out_count;
     push(a->relay, false, message, sizeof message);
     poll_a_little(agent);
@@ -485,32 +513,81 @@ static bool app_handshake(cz_agent *agent, app *a, const uint8_t *key)
         return false;
     }
     frame *answer = &a->relay->out[sent_before % 64];
-    if (answer->length != 2 + CZ_HANDSHAKE_SIZE) {
+    if (answer->length != 2 + CZ_HANDSHAKE_SECOND_SIZE || answer->data[0] != (CZ_HANDSHAKE_SECOND_SIZE >> 8) || answer->data[1] != (CZ_HANDSHAKE_SECOND_SIZE & 255)) {
         return false;
     }
-    uint8_t payload[16];
-    return cz_noise_initiate_finish(&hs, answer->data + 2, CZ_HANDSHAKE_SIZE, payload, &a->keys);
+    return cz_noise_initiate_finish(&hs, answer->data + 2, CZ_HANDSHAKE_SECOND_SIZE, NULL, &a->keys);
 }
 
-/* A control-stream message from the app (stream 1; `open` sends SYN with it). */
+/*
+ * A control-stream message from the app (stream 1; `open` sends SYN with it). A long one (a lease
+ * renewal) takes several mux frames, each in an encrypted message of its own, as the other SDKs send it.
+ */
 static void app_control(cz_agent *agent, app *a, const char *json, bool open)
 {
-    uint8_t message[2 + 12 + 4 + 2400 + 16];
+    static uint8_t data[4 + CONTROL_SIZE];
     size_t length = strlen(json);
-    uint8_t *plain = message + 2;
-    memset(plain, 0, 12);
-    plain[1] = MUX_DATA;
-    plain[3] = open ? FLAG_SYN : 0;
-    put32(plain + 4, 1);
-    put32(plain + 8, (uint32_t)(4 + length));
-    put32(plain + 12, (uint32_t)length);
-    memcpy(plain + 16, json, length);
-    size_t plain_size = 16 + length;
-    cz_noise_encrypt(&a->keys, plain, plain_size);
-    message[0] = (uint8_t)((plain_size + 16) >> 8);
-    message[1] = (uint8_t)(plain_size + 16);
-    push(a->relay, false, message, (int)(2 + plain_size + 16));
+    put32(data, (uint32_t)length);
+    memcpy(data + 4, json, length);
+    size_t total = 4 + length;
+    for (size_t offset = 0; offset < total; offset += MAX_DATA) {
+        uint8_t message[2 + CZ_MAX_PLAINTEXT + CZ_TAG_SIZE];
+        size_t chunk = total - offset < MAX_DATA ? total - offset : MAX_DATA;
+        uint8_t *plain = message + 2;
+        memset(plain, 0, 12);
+        plain[1] = MUX_DATA;
+        plain[3] = open && offset == 0 ? FLAG_SYN : 0;
+        put32(plain + 4, 1);
+        put32(plain + 8, (uint32_t)chunk);
+        memcpy(plain + 12, data + offset, chunk);
+        size_t plain_size = 12 + chunk;
+        cz_noise_encrypt(&a->keys, plain, plain_size);
+        message[0] = (uint8_t)((plain_size + 16) >> 8);
+        message[1] = (uint8_t)(plain_size + 16);
+        push(a->relay, false, message, (int)(2 + plain_size + 16));
+    }
     poll_a_little(agent);
+}
+
+/*
+ * What the agent sent on the control stream (stream 1) to the peer `a` in the relay's frames from
+ * `first` on, as the peer reads it: decrypted and joined. The messages before `first` were not read
+ * by the test, so the counter of the first one is found by trying.
+ */
+static size_t peer_control_bytes(app *a, int first, uint8_t *out, size_t capacity)
+{
+    size_t used = 0;
+    bool synced = false;
+    for (int i = first; i < a->relay->out_count; i++) {
+        frame *f = &a->relay->out[i % 64];
+        if (f->text || f->length < 2 + CZ_TAG_SIZE + MUX_HEADER) {
+            continue;
+        }
+        static uint8_t plain[2 + CZ_MAX_PLAINTEXT + CZ_TAG_SIZE];
+        size_t size = (size_t)f->length - 2;
+        bool opened = false;
+        for (int tries = 0; tries < (synced ? 1 : 200) && !opened; tries++) {
+            memcpy(plain, f->data + 2, size);
+            cz_noise_transport attempt = a->keys;
+            opened = cz_noise_decrypt(&attempt, plain, size);
+            if (opened) {
+                a->keys = attempt;
+            } else {
+                a->keys.receive_counter++;
+            }
+        }
+        if (!opened) {
+            return 0;
+        }
+        synced = true;
+        uint32_t stream = get32(plain + 4);
+        uint32_t length = get32(plain + 8);
+        if (plain[1] == MUX_DATA && stream == 1 && used + length <= capacity) {
+            memcpy(out + used, plain + MUX_HEADER, length);
+            used += length;
+        }
+    }
+    return used;
 }
 
 static void app_bind(cz_agent *agent, app *a)
@@ -626,7 +703,7 @@ static void test_backoff(void)
     const char *hello = sent_signal("\"hello\"");
     CHECK("hello names sdk esp32", hello != NULL && strstr(hello, "\"sdk\":\"esp32\"") != NULL);
     CHECK("hello names sdkVersion", hello != NULL && strstr(hello, "\"sdkVersion\":\"" CZ_VERSION "\"") != NULL);
-    CHECK("hello names protocol 1", hello != NULL && strstr(hello, "\"protocol\":1,") != NULL);
+    CHECK("hello names protocol 3", hello != NULL && strstr(hello, "\"protocol\":3,") != NULL);
     CHECK("hello: agentVersion is the library's when the firmware names none", hello != NULL && strstr(hello, "\"agentVersion\":\"" CZ_VERSION "\"") != NULL);
     push_text(signaling, "{\"t\":\"error\",\"re\":\"1\",\"d\":{\"code\":\"SIGNALING_UNAVAILABLE\",\"message\":\"busy\",\"retryAfter\":20}}");
     push_close(signaling, 4401, "SIGNALING_UNAVAILABLE");
@@ -767,7 +844,7 @@ static void test_sessions(void)
     /* The 32-bit millisecond clock wraps around 3 s into this test. */
     fake_ms = 0xFFFFFFFFull - 3000;
     fake_heap = SIZE_MAX;
-    char key1[200], key2[200];
+    char key1[JWK_SIZE], key2[JWK_SIZE];
     jwk(key1, sizeof key1, "k1", public1);
     jwk(key2, sizeof key2, "k2", public2);
     snprintf(jwks_document, sizeof jwks_document, "{\"keys\":[%s]}", key1);
@@ -834,7 +911,7 @@ static void test_sessions(void)
     int64_t lease_before = s4 != NULL ? s4->lease_expires : 0;
     int requests_before = jwks_requests;
     char *renewal = make_grant("k2", signer2, "s4", "app4", agent_now(agent), 300);
-    char json[2400];
+    char json[7000];
     snprintf(json, sizeof json, "{\"lease\":{\"grant\":\"%s\"}}", renewal);
     app_control(agent, &fourth, json, false);
     s4 = find(agent, "s4");
@@ -960,7 +1037,7 @@ static int local_connect(uint16_t port)
  */
 static bool link_established(cz_agent *agent, app *a, const char *sid)
 {
-    char id[16], message[3000];
+    char id[16], message[8000];
     sent_id("\"connect.request\"", id, sizeof id);
     cz_copy(a->sid, sizeof a->sid, sid);
     a->token = make_grant("k1", signer1, sid, "dev1", agent_now(agent), 300);
@@ -979,24 +1056,26 @@ static bool link_established(cz_agent *agent, app *a, const char *sid)
     int sent_before = a->relay->out_count;
     push_text(a->relay, "{\"t\":\"paired\"}");
     poll_a_little(agent);
-    if (a->relay->out_count != sent_before + 1 || a->relay->out[sent_before % 64].length != 2 + CZ_HANDSHAKE_SIZE) {
+    if (a->relay->out_count != sent_before + 1 || a->relay->out[sent_before % 64].length != 2 + CZ_HANDSHAKE_FIRST_SIZE) {
         return false;
     }
     char prologue[160], hash[65];
-    uint8_t digest[32], ephemeral[32], reply[2 + CZ_HANDSHAKE_SIZE];
+    uint8_t digest[32], ephemeral[32], kem_random[CZ_KEM_RANDOM_SIZE], reply[2 + CZ_HANDSHAKE_SECOND_SIZE];
     cz_sha256(a->token, strlen(a->token), digest);
     cz_hex(digest, 32, hash);
-    int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/1|%s|%s", sid, hash);
-    cz_noise_handshake hs;
-    if (!cz_noise_respond_begin(&hs, (const uint8_t *)prologue, (size_t)prologue_size, the_key, a->relay->out[sent_before % 64].data + 2, CZ_HANDSHAKE_SIZE, NULL)) {
+    int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/2|%s|%s", sid, hash);
+    static cz_noise_handshake hs;
+    if (!cz_noise_respond_begin(&hs, (const uint8_t *)prologue, (size_t)prologue_size, the_key, a->relay->out[sent_before % 64].data + 2,
+                                CZ_HANDSHAKE_FIRST_SIZE, NULL)) {
         return false;
     }
     cz_random(ephemeral, sizeof ephemeral);
-    if (!cz_noise_respond_finish(&hs, ephemeral, NULL, 0, reply + 2, &a->keys)) {
+    cz_random(kem_random, sizeof kem_random);
+    if (!cz_noise_respond_finish(&hs, ephemeral, kem_random, NULL, 0, reply + 2, &a->keys)) {
         return false;
     }
-    reply[0] = 0;
-    reply[1] = CZ_HANDSHAKE_SIZE;
+    reply[0] = (uint8_t)(CZ_HANDSHAKE_SECOND_SIZE >> 8);
+    reply[1] = (uint8_t)CZ_HANDSHAKE_SECOND_SIZE;
     push(a->relay, false, reply, sizeof reply);
     poll_a_little(agent);
     char json[300];
@@ -1024,7 +1103,7 @@ static void test_replace_when_full(void)
 {
     printf("\n== replace_when_full: short of memory, the oldest session makes room for the new one\n");
     fake_heap = SIZE_MAX;
-    char key1[200];
+    char key1[JWK_SIZE];
     jwk(key1, sizeof key1, "k1", public1);
     snprintf(jwks_document, sizeof jwks_document, "{\"keys\":[%s]}", key1);
     replace_when_full = true;
@@ -1075,7 +1154,7 @@ static void test_key_rotation(void)
     fake_ms = 1000000;
     fake_heap = SIZE_MAX;
     link_port = 0;
-    char key1[200], key2[200], key3[200];
+    char key1[JWK_SIZE], key2[JWK_SIZE], key3[JWK_SIZE];
     jwk(key1, sizeof key1, "k1", public1);
     jwk(key2, sizeof key2, "k2", public2);
     jwk(key3, sizeof key3, "k3", public2);
@@ -1107,7 +1186,7 @@ static void test_key_rotation(void)
     cz_session *r1 = find(agent, "r1");
     int64_t lease_before = r1 != NULL ? r1->lease_expires : 0;
     char *renewal = make_grant("k1", signer1, "r1", "app1", agent_now(agent), 600);
-    char json[2400];
+    char json[7000];
     snprintf(json, sizeof json, "{\"lease\":{\"grant\":\"%s\"}}", renewal);
     app_control(agent, &first, json, false);
     free(renewal);
@@ -1195,7 +1274,7 @@ static void test_rate_limited(void)
     printf("\n== RATE_LIMITED: connect.request, session.update, lease.request wait retryAfter\n");
     fake_ms = 5000000;
     fake_heap = SIZE_MAX;
-    char key1[200];
+    char key1[JWK_SIZE];
     jwk(key1, sizeof key1, "k1", public1);
     snprintf(jwks_document, sizeof jwks_document, "{\"keys\":[%s]}", key1);
     jwks_status = 200;
@@ -1274,7 +1353,7 @@ static void test_signal_drop(void)
     printf("\n== signaling lost and back: sessions run on, the link renews on the new connection\n");
     fake_ms = 9000000;
     fake_heap = SIZE_MAX;
-    char key1[200];
+    char key1[JWK_SIZE];
     jwk(key1, sizeof key1, "k1", public1);
     snprintf(jwks_document, sizeof jwks_document, "{\"keys\":[%s]}", key1);
     jwks_status = 200;
@@ -1309,7 +1388,7 @@ static void test_signal_drop(void)
 
     /* The session to this device still takes its lease renewal over the session while signaling is down. */
     int relay_sent = cam.relay->out_count;
-    char json[2400];
+    char json[7000];
     char *renewal = make_grant("k1", signer1, "d2", "app1", agent_now(agent), 300);
     snprintf(json, sizeof json, "{\"lease\":{\"grant\":\"%s\"}}", renewal);
     int64_t device_lease = find(agent, "d2")->lease_expires;
@@ -1330,19 +1409,27 @@ static void test_signal_drop(void)
     cz_session *l2 = find(agent, "l2");
     int64_t link_lease = l2->lease_expires;
     renewal = make_grant("k1", signer1, "l2", "dev1", agent_now(agent), 300);
-    char message[2400];
+    int cam_before = cam.relay->out_count;
+    char message[8000];
     snprintf(message, sizeof message, "{\"t\":\"lease.grant\",\"re\":\"%s\",\"d\":{\"sid\":\"l2\",\"grant\":\"%s\"}}", new_id, renewal);
     push_text(signaling, message);
     poll_a_little(agent);
-    free(renewal);
     l2 = find(agent, "l2");
     CHECK("lease.grant on the new connection prolongs the link's lease", l2 != NULL && l2->lease_expires > link_lease);
     CHECK("... and goes to the device and the relay", cam.relay->out_count > relay_sent && relay_got(cam.relay, "\"t\":\"lease\""));
+    /* The renewal with its hybrid signature does not fit into one mux frame: the device gets it whole, in two. */
+    static uint8_t control[CONTROL_SIZE + 4];
+    static char expected[CONTROL_SIZE];
+    size_t control_size = peer_control_bytes(&cam, cam_before, control, sizeof control);
+    int expected_size = snprintf(expected, sizeof expected, "{\"lease\":{\"grant\":\"%s\"}}", renewal);
+    CHECK("... the device reads the whole renewal from the control stream", control_size == (size_t)expected_size + 4 && get32(control) == (uint32_t)expected_size
+                                                                                && memcmp(control + 4, expected, (size_t)expected_size) == 0);
 
     /* A request of the link lost with the connection: the waiting connection stays for the next one. */
     session_end(find(agent, "l2"), "SESSION_CLOSED", true);
     poll_a_little(agent);
     CHECK("the link's session ended", find(agent, "l2") == NULL);
+    free(renewal);
     int second = local_connect(47312);
     poll_a_little(agent);
     CHECK("a new connection asks again", count_signal("\"connect.request\"") >= 1 && agent->links[0].session != NULL);
@@ -1371,6 +1458,9 @@ int main(void)
     uECC_set_rng(rng_for_uecc);
     uECC_make_key(public1, signer1, uECC_secp256r1());
     uECC_make_key(public2, signer2, uECC_secp256r1());
+    if (test_mldsa44_keypair(ml_public1, ml_signer1) != 0 || test_mldsa44_keypair(ml_public2, ml_signer2) != 0) {
+        return 1;
+    }
     cz_random(the_key, sizeof the_key);
     cz_random(wrong_key, sizeof wrong_key);
     snprintf(login_ok, sizeof login_ok, "{\"endpointId\":\"dev1\",\"accessToken\":\"token-1\",\"expiresIn\":900}");

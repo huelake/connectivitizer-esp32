@@ -1,6 +1,8 @@
 /* Encodings and SHA-256. Small, without dependencies, the same on every chip. */
 #include "cz_internal.h"
 
+#include <stdlib.h>
+
 /* ---- SHA-256 (FIPS 180-4) ----------------------------------------------------------------- */
 
 static const uint32_t K[64] = {
@@ -246,4 +248,31 @@ void cz_copy(char *out, size_t capacity, const char *text)
         memcpy(out, text, length);
     }
     out[length] = '\0';
+}
+
+/* ---- Memory for ML-KEM and ML-DSA (vendor/mlkem_native_config.h, mldsa_native_config.h) -------- */
+
+/*
+ * Their types ask for 32-byte alignment, and malloc promises 8 at most (4 on some chips). One block
+ * is taken 32 bytes larger than asked; the byte in front of the aligned address says how far in it is.
+ */
+#define PQ_ALIGN 32u
+
+void *cz_pq_alloc(size_t size)
+{
+    uint8_t *block = (uint8_t *)malloc(size + PQ_ALIGN);
+    if (block == NULL) {
+        return NULL;
+    }
+    uint8_t *aligned = block + PQ_ALIGN - ((uintptr_t)block % PQ_ALIGN); /* 1 to 32 bytes in */
+    aligned[-1] = (uint8_t)(aligned - block);
+    return aligned;
+}
+
+void cz_pq_free(void *pointer)
+{
+    if (pointer != NULL) {
+        uint8_t *aligned = (uint8_t *)pointer;
+        free(aligned - aligned[-1]);
+    }
 }

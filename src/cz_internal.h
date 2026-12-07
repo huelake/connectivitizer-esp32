@@ -43,6 +43,10 @@ bool cz_equal(const uint8_t *a, const uint8_t *b, size_t size);
 /* Copies at most capacity - 1 characters and always terminates. */
 void cz_copy(char *out, size_t capacity, const char *text);
 
+/* Heap memory aligned to 32 bytes, for the temporaries of ML-KEM and ML-DSA (see vendor/mlkem_native_config.h). */
+void *cz_pq_alloc(size_t size);
+void cz_pq_free(void *pointer);
+
 /* ---- cz_json.c: reading JSON without allocating ------------------------------------------ */
 
 typedef struct {
@@ -72,9 +76,21 @@ int cz_json_quote(char *out, size_t capacity, const char *text);
 
 #define CZ_KEY_SIZE 32
 #define CZ_TAG_SIZE 16
-#define CZ_HANDSHAKE_SIZE (CZ_KEY_SIZE + CZ_TAG_SIZE)
 #define CZ_MAX_PLAINTEXT 4096
+/* ML-KEM-768 (FIPS 203): encapsulation key, decapsulation key, ciphertext; the randomness of key generation (d || z) and encapsulation (m). */
+#define CZ_KEM_PUBLIC_SIZE 1184
+#define CZ_KEM_SECRET_SIZE 2400
+#define CZ_KEM_CIPHERTEXT_SIZE 1088
+#define CZ_KEM_SEED_SIZE 64
+#define CZ_KEM_RANDOM_SIZE 32
+/* The handshake messages with empty payloads: e, encrypted e1, tag (1,248 bytes); e, encrypted ML-KEM ciphertext, tag (1,152 bytes). */
+#define CZ_HANDSHAKE_FIRST_SIZE (CZ_KEY_SIZE + CZ_KEM_PUBLIC_SIZE + CZ_TAG_SIZE + CZ_TAG_SIZE)
+#define CZ_HANDSHAKE_SECOND_SIZE (CZ_KEY_SIZE + CZ_KEM_CIPHERTEXT_SIZE + CZ_TAG_SIZE + CZ_TAG_SIZE)
 
+/*
+ * The state of one handshake, about 2.6 KB: the agent keeps it on the heap for the time of the
+ * handshake only. Each role holds one ML-KEM key in it between its two steps.
+ */
 typedef struct {
     uint8_t chaining_key[32];
     uint8_t hash[32];
@@ -82,6 +98,10 @@ typedef struct {
     uint64_t counter;
     uint8_t ephemeral[32];
     uint8_t remote_public[32];
+    union {
+        uint8_t secret[CZ_KEM_SECRET_SIZE];        /* initiator: its decapsulation key */
+        uint8_t remote_public[CZ_KEM_PUBLIC_SIZE]; /* responder: the initiator's encapsulation key */
+    } kem;
 } cz_noise_handshake;
 
 typedef struct {
@@ -96,22 +116,33 @@ bool cz_shared_key_parse(const char *text, uint8_t key[CZ_KEY_SIZE]);
 
 /*
  * The responder's side. Processes the initiator's message with one candidate key; false when the
- * message was not made with that key. The payload (payload_size = message size - 48 bytes) is
- * written to `payload` if that is not NULL.
+ * message was not made with that key. The payload (payload_size = message size - 1,248 bytes) is
+ * written to `payload`; it may be NULL when the payload is empty (or at most 64 bytes, and not wanted).
  */
 bool cz_noise_respond_begin(cz_noise_handshake *hs, const uint8_t *prologue, size_t prologue_size, const uint8_t key[CZ_KEY_SIZE],
                             const uint8_t *message, size_t message_size, uint8_t *payload);
 
-/* Writes the responder's message (32 + payload_size + 16 bytes) and derives the transport keys. False on an invalid key-agreement value. */
-bool cz_noise_respond_finish(cz_noise_handshake *hs, const uint8_t ephemeral_private[CZ_KEY_SIZE], const uint8_t *payload, size_t payload_size,
-                             uint8_t *message, cz_noise_transport *transport);
+/*
+ * Writes the responder's message (1,152 + payload_size bytes) and derives the transport keys.
+ * `kem_random` is the randomness of the ML-KEM encapsulation. False on an invalid key-agreement
+ * value or ML-KEM key from the initiator, or when memory ran out.
+ */
+bool cz_noise_respond_finish(cz_noise_handshake *hs, const uint8_t ephemeral_private[CZ_KEY_SIZE], const uint8_t kem_random[CZ_KEM_RANDOM_SIZE],
+                             const uint8_t *payload, size_t payload_size, uint8_t *message, cz_noise_transport *transport);
 
-/* The initiator's side, used by the tests: writes the first message (32 + payload_size + 16 bytes). */
-void cz_noise_initiate(cz_noise_handshake *hs, const uint8_t *prologue, size_t prologue_size, const uint8_t key[CZ_KEY_SIZE],
-                       const uint8_t ephemeral_private[CZ_KEY_SIZE], const uint8_t *payload, size_t payload_size, uint8_t *message);
+/*
+ * The initiator's side: writes the first message (1,248 + payload_size bytes). `kem_seed` is the
+ * randomness of the ML-KEM key pair. False when memory ran out.
+ */
+bool cz_noise_initiate(cz_noise_handshake *hs, const uint8_t *prologue, size_t prologue_size, const uint8_t key[CZ_KEY_SIZE],
+                       const uint8_t ephemeral_private[CZ_KEY_SIZE], const uint8_t kem_seed[CZ_KEM_SEED_SIZE], const uint8_t *payload,
+                       size_t payload_size, uint8_t *message);
 
-/* The initiator reads the responder's message. False when it was not made with the same key. */
-bool cz_noise_initiate_finish(cz_noise_handshake *hs, const uint8_t *message, size_t message_size, uint8_t *payload, cz_noise_transport *transport);
+/*
+ * The initiator reads the responder's message, which it decrypts in place. False when it was not
+ * made with the same key. `payload` as for cz_noise_respond_begin (payload_size = message size - 1,152).
+ */
+bool cz_noise_initiate_finish(cz_noise_handshake *hs, uint8_t *message, size_t message_size, uint8_t *payload, cz_noise_transport *transport);
 
 /* Encrypts in place: `data` holds `size` plaintext bytes and room for the 16-byte tag after them. */
 void cz_noise_encrypt(cz_noise_transport *transport, uint8_t *data, size_t size);
@@ -126,9 +157,15 @@ bool cz_noise_decrypt(cz_noise_transport *transport, uint8_t *data, size_t size)
 #define CZ_NAME_SIZE 61
 #define CZ_ID_SIZE 40
 
+#define CZ_MLDSA_PUBLIC_SIZE 1312
+#define CZ_MLDSA_SIGNATURE_SIZE 2420
+#define CZ_ES256_SIGNATURE_SIZE 64
+
+/* A key grants are signed with (protocol section 11.6): a P-256 key and an ML-DSA-44 key under one kid. */
 typedef struct {
     char kid[24];
-    uint8_t public_key[64]; /* x || y */
+    uint8_t public_key[64]; /* P-256: x || y */
+    uint8_t ml_dsa_key[CZ_MLDSA_PUBLIC_SIZE];
 } cz_grant_key;
 
 typedef struct {
@@ -155,8 +192,8 @@ int cz_grant_keys_parse(const char *json, size_t length, cz_grant_key *keys, int
 bool cz_grant_key_id(const char *token, char *kid, size_t capacity);
 
 /*
- * Verifies signature, audience and time of a grant token and reads it. `scratch` is working
- * memory of at least the token's length. Returns NULL on success, otherwise the error code.
+ * Verifies both signatures, the audience and the time of a grant token and reads it. `scratch` is
+ * working memory of at least the token's length. Returns NULL on success, otherwise the error code.
  */
 const char *cz_grant_verify(const char *token, const cz_grant_key *keys, int key_count, int64_t now, bool for_session_start,
                             uint8_t *scratch, size_t scratch_size, cz_grant *out);

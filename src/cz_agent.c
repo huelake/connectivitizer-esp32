@@ -6,8 +6,12 @@
  * the sessions applications open to it, and the initiator of the sessions it opens itself for its
  * links. A link is a local port; what connects to it becomes a stream to a service of another device.
  *
- * Memory: an idle agent holds two buffers of 4 KB. Each session adds about 10 KB while it lasts,
- * plus its path (a TLS connection to the relay, or the KCP windows of a direct path).
+ * Memory: an idle agent holds about 23 KB, most of it two buffers of 8 KB and the grant keys. Each
+ * session adds about 17 KB and its grant token (about 4 KB) while it lasts, plus its path (a TLS
+ * connection to the relay, or the KCP windows of a direct path). The shared-key handshake borrows
+ * about 2.6 KB for its state and up to 14 KB for ML-KEM from the heap for a few milliseconds, and
+ * verifying a grant about 9 KB for ML-DSA: those are not kept, and not put on the stack of the
+ * task either.
  */
 #include "cz_internal.h"
 
@@ -19,12 +23,14 @@
 
 /* ---- Sizes and timings -------------------------------------------------------------------- */
 
-#define BUFFER_SIZE 4096
+/* A signaling message, the JWKS document, the login answer (protocol section 12): grants with hybrid signatures make them long. */
+#define BUFFER_SIZE 8192
 #define MUX_HEADER 12
 #define TX_OFFSET (CZ_WS_HEADROOM + 2)        /* room for a WebSocket header and the message length */
 #define MAX_DATA (CZ_MAX_PLAINTEXT - MUX_HEADER) /* one mux frame travels in one encrypted message */
 #define INITIAL_WINDOW 262144u
-#define CONTROL_SIZE 2048
+/* A control message: a lease renewal carries a grant of up to 6,144 characters (protocol section 12). */
+#define CONTROL_SIZE 6400
 #define DATAGRAM_SIZE 1200
 /* KCP windows in segments of about 1.2 KB: what a direct path may hold in memory in each direction. */
 #ifndef CZ_KCP_WINDOW
@@ -66,7 +72,7 @@
 #define BACKOFF_FIRST_MS 1000
 #define BACKOFF_MAX_MS 300000 /* 5 minutes */
 #define RETRY_AFTER_MAX_SECONDS 600 /* a longer delay asked for is taken as this: a mistake must not silence a fleet for good */
-#define PROTOCOL_REVISION 1         /* the revision of the protocol document this library implements, sent in hello */
+#define PROTOCOL_REVISION 3         /* the revision of the protocol document this library implements, sent in hello */
 
 /*
  * Sessions opened to this device, one more for a new one while it proves that it holds a shared
@@ -77,15 +83,30 @@
 #define SESSION_SLOTS (CZ_MAX_SESSIONS + PENDING_SLOTS + CZ_MAX_LINKS)
 
 /*
- * The free heap below which no further session is started next to running ones: a session through
- * the relay measured about 65 KB on an ESP32-S3 (session, TLS connection to the relay). With less, the
- * new one would fail anyway, and running sessions and the connection to the platform would run short.
+ * The free heap a new session needs next to running ones, checked when the offer comes in (its
+ * grant check has taken its share by then): what the session borrows beyond that at its peak, plus
+ * about 20 KB for Wi-Fi, lwIP and the connection to the platform. Measured on an ESP32-C3 with
+ * protocol revision 3 (2026-12-07): next to a running direct session (about 30 KB) the offer finds
+ * about 75 KB free; a new direct session then borrows up to about 45 KB more, one through the relay
+ * (TLS connection to the relay) about 68 KB. A session that may go direct is admitted with
+ * CZ_DIRECT_SESSION_HEAP free; should it fall back to the relay, it opens the relay connection only
+ * with CZ_SESSION_HEAP free (relay_has_room). Alone, a session has the whole heap: the check only
+ * applies next to running sessions. So on the C3 a new app that reaches the device directly takes
+ * over from a running direct session after proving its key; one through the relay, or one next to a
+ * relay session (about 70 KB), needs replace_when_full.
  */
 #ifndef CZ_SESSION_HEAP
 #if defined(ESP_PLATFORM)
-#define CZ_SESSION_HEAP (72u * 1024u)
+#define CZ_SESSION_HEAP (88u * 1024u)
 #else
 #define CZ_SESSION_HEAP 0u
+#endif
+#endif
+#ifndef CZ_DIRECT_SESSION_HEAP
+#if defined(ESP_PLATFORM)
+#define CZ_DIRECT_SESSION_HEAP (64u * 1024u)
+#else
+#define CZ_DIRECT_SESSION_HEAP CZ_SESSION_HEAP
 #endif
 #endif
 
@@ -215,7 +236,7 @@ typedef struct cz_session {
     bool report_due;      /* "established" still has to be reported: signaling was down, or the report was refused */
     uint32_t reported_at; /* cz_millis() of the last session.update about this session */
     uint32_t next_stream; /* initiator: the number of the next stream it opens */
-    cz_noise_handshake *handshake; /* initiator: between its handshake message and the answer */
+    cz_noise_handshake *handshake; /* initiator: on the heap between its handshake message and the answer */
     char direct_failure[28];       /* initiator: why the session is not direct, or empty */
     bool peer_direct; /* the peer can do UDP */
     bool direct;      /* the session runs (or tries to run) on a direct path */
@@ -251,6 +272,10 @@ typedef struct cz_session {
     bool proven;      /* opened to this device: the initiator has shown that it holds one of the shared keys */
     uint32_t created; /* cz_millis() when the session was set up: which one is the oldest */
 } cz_session;
+
+/* The handshake messages travel through the same buffers as the encrypted messages after them. */
+_Static_assert(sizeof(((cz_session *)0)->rx) >= 2 + CZ_HANDSHAKE_FIRST_SIZE, "rx holds a handshake message");
+_Static_assert(sizeof(((cz_session *)0)->tx) >= TX_OFFSET + CZ_HANDSHAKE_FIRST_SIZE, "tx holds a handshake message");
 
 typedef struct {
     char name[CZ_NAME_SIZE];
@@ -945,6 +970,21 @@ static bool stream_send(cz_session *session, cz_stream *stream, size_t size)
     return session_send_frame(session, MUX_DATA, first_frame_flags(stream), stream->id, (uint32_t)size, size);
 }
 
+/* Sends `size` bytes on a stream in as many frames as they need: a lease renewal does not fit into one. */
+static bool stream_send_bytes(cz_session *session, cz_stream *stream, const uint8_t *data, size_t size)
+{
+    while (size > 0) {
+        size_t chunk = size < MAX_DATA ? size : MAX_DATA;
+        memcpy(session_payload(session), data, chunk);
+        if (!stream_send(session, stream, chunk)) {
+            return false;
+        }
+        data += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
 /* A JSON message with a length prefix of 2 (service streams) or 4 (control stream) bytes. */
 static bool stream_send_json(cz_session *session, cz_stream *stream, int prefix, const char *json)
 {
@@ -1581,9 +1621,13 @@ static void session_pump(cz_session *session)
 
     if (session->phase == PHASE_HANDSHAKE && session->initiator) {
         char prologue[160];
-        int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/1|%s|%s", session->grant.session_id, session->grant_hash);
+        int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/2|%s|%s", session->grant.session_id, session->grant_hash);
         if (session->handshake == NULL) {
-            /* This side begins: 32 bytes of key agreement and a 16-byte tag, behind a 2-byte length. */
+            /*
+             * This side begins: its X25519 key and its ML-KEM key (encrypted) with a tag, 1,248 bytes
+             * behind a 2-byte length. The state keeps the ML-KEM secret key until the answer: on the
+             * heap, and only until then.
+             */
             session->handshake = (cz_noise_handshake *)malloc(sizeof *session->handshake);
             if (session->handshake == NULL) {
                 session_end(session, "E2E_HANDSHAKE_FAILED", false);
@@ -1591,15 +1635,20 @@ static void session_pump(cz_session *session)
             }
             uint8_t *first = session->tx + TX_OFFSET;
             uint8_t ephemeral[CZ_KEY_SIZE];
+            uint8_t kem_seed[CZ_KEM_SEED_SIZE];
             cz_random(ephemeral, sizeof ephemeral);
-            cz_noise_initiate(session->handshake, (const uint8_t *)prologue, (size_t)prologue_size, session->link->key, ephemeral, NULL, 0, first);
+            cz_random(kem_seed, sizeof kem_seed);
+            bool written = cz_noise_initiate(session->handshake, (const uint8_t *)prologue, (size_t)prologue_size, session->link->key, ephemeral, kem_seed,
+                                             NULL, 0, first);
             memset(ephemeral, 0, sizeof ephemeral);
-            first[-2] = (uint8_t)(CZ_HANDSHAKE_SIZE >> 8);
-            first[-1] = (uint8_t)CZ_HANDSHAKE_SIZE;
-            bool sent = session->direct ? ikcp_send(session->d->kcp, (const char *)first - 2, CZ_HANDSHAKE_SIZE + 2) >= 0
-                                        : cz_ws_send(&session->relay, false, first - 2, CZ_HANDSHAKE_SIZE + 2);
+            memset(kem_seed, 0, sizeof kem_seed);
+            first[-2] = (uint8_t)(CZ_HANDSHAKE_FIRST_SIZE >> 8);
+            first[-1] = (uint8_t)CZ_HANDSHAKE_FIRST_SIZE;
+            bool sent = written
+                        && (session->direct ? ikcp_send(session->d->kcp, (const char *)first - 2, CZ_HANDSHAKE_FIRST_SIZE + 2) >= 0
+                                            : cz_ws_send(&session->relay, false, first - 2, CZ_HANDSHAKE_FIRST_SIZE + 2));
             if (!sent) {
-                session_end(session, "E2E_HANDSHAKE_FAILED", false);
+                session_end(session, "E2E_HANDSHAKE_FAILED", false); /* the state is wiped and freed with the session */
                 return;
             }
             session->rx_used = 0;
@@ -1622,15 +1671,15 @@ static void session_pump(cz_session *session)
                     session_end(session, "E2E_SHARED_KEY_MISMATCH", false);
                     return;
                 }
-                if (length != CZ_HANDSHAKE_SIZE) {
+                if (length != CZ_HANDSHAKE_SECOND_SIZE) {
                     session_end(session, "E2E_HANDSHAKE_FAILED", false);
                     return;
                 }
             }
         }
         session->rx_used = 0;
-        uint8_t no_payload[64];
-        bool ready = cz_noise_initiate_finish(session->handshake, session->rx + 2, CZ_HANDSHAKE_SIZE, no_payload, &session->noise);
+        /* A false here is a key that does not fit - or, rarely, a heap that could not lend ML-KEM its temporaries. */
+        bool ready = cz_noise_initiate_finish(session->handshake, session->rx + 2, CZ_HANDSHAKE_SECOND_SIZE, NULL, &session->noise);
         memset(session->handshake, 0, sizeof *session->handshake);
         free(session->handshake);
         session->handshake = NULL;
@@ -1663,9 +1712,9 @@ static void session_pump(cz_session *session)
     }
 
     if (session->phase == PHASE_HANDSHAKE) {
-        /* The initiator's handshake message: 32 bytes of key agreement and a 16-byte tag, behind a 2-byte length. */
-        while (session->rx_used < 2 + CZ_HANDSHAKE_SIZE) {
-            int size = path_read(session, session->rx + session->rx_used, 2 + CZ_HANDSHAKE_SIZE - session->rx_used, &reason);
+        /* The initiator's handshake message: its X25519 key and its ML-KEM key (encrypted) with a tag, 1,248 bytes behind a 2-byte length. */
+        while (session->rx_used < 2 + CZ_HANDSHAKE_FIRST_SIZE) {
+            int size = path_read(session, session->rx + session->rx_used, 2 + CZ_HANDSHAKE_FIRST_SIZE - session->rx_used, &reason);
             if (size < 0) {
                 session_end(session, strcmp(reason, "PATH_CLOSED") == 0 ? "E2E_HANDSHAKE_FAILED" : reason, false);
                 return;
@@ -1674,7 +1723,7 @@ static void session_pump(cz_session *session)
                 return;
             }
             session->rx_used += size;
-            if (session->rx_used >= 2 && ((session->rx[0] << 8) | session->rx[1]) != CZ_HANDSHAKE_SIZE) {
+            if (session->rx_used >= 2 && ((session->rx[0] << 8) | session->rx[1]) != CZ_HANDSHAKE_FIRST_SIZE) {
                 session_end(session, "E2E_HANDSHAKE_FAILED", false);
                 return;
             }
@@ -1682,22 +1731,32 @@ static void session_pump(cz_session *session)
         session->rx_used = 0;
 
         char prologue[160];
-        int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/1|%s|%s", session->grant.session_id, session->grant_hash);
-        cz_noise_handshake handshake;
+        int prologue_size = snprintf(prologue, sizeof prologue, "cz-e2e-shared-key/2|%s|%s", session->grant.session_id, session->grant_hash);
+        /* The state (about 2.6 KB with the initiator's ML-KEM key) lives on the heap for these few lines, not on the task's stack. */
+        cz_noise_handshake *handshake = (cz_noise_handshake *)malloc(sizeof *handshake);
+        if (handshake == NULL) {
+            session_end(session, "E2E_HANDSHAKE_FAILED", false);
+            return;
+        }
         bool matched = false;
         /* The device may hold several keys; the one the initiator used is found by trying them. */
         for (int i = 0; i < agent->key_count && !matched; i++) {
-            matched = cz_noise_respond_begin(&handshake, (const uint8_t *)prologue, (size_t)prologue_size, agent->keys[i], session->rx + 2, CZ_HANDSHAKE_SIZE, NULL);
+            matched = cz_noise_respond_begin(handshake, (const uint8_t *)prologue, (size_t)prologue_size, agent->keys[i], session->rx + 2,
+                                             CZ_HANDSHAKE_FIRST_SIZE, NULL);
         }
 
         uint8_t *answer = session->tx + TX_OFFSET;
         uint8_t ephemeral[CZ_KEY_SIZE];
+        uint8_t kem_random[CZ_KEM_RANDOM_SIZE];
         cz_random(ephemeral, sizeof ephemeral);
-        bool ready = matched && cz_noise_respond_finish(&handshake, ephemeral, NULL, 0, answer, &session->noise);
+        cz_random(kem_random, sizeof kem_random);
+        bool ready = matched && cz_noise_respond_finish(handshake, ephemeral, kem_random, NULL, 0, answer, &session->noise);
         memset(ephemeral, 0, sizeof ephemeral);
-        memset(&handshake, 0, sizeof handshake);
+        memset(kem_random, 0, sizeof kem_random);
+        memset(handshake, 0, sizeof *handshake);
+        free(handshake);
         /* An empty message in place of the handshake message tells the initiator that no key fits. */
-        size_t answer_size = ready ? CZ_HANDSHAKE_SIZE : 0;
+        size_t answer_size = ready ? CZ_HANDSHAKE_SECOND_SIZE : 0;
         answer[-2] = (uint8_t)(answer_size >> 8);
         answer[-1] = (uint8_t)answer_size;
         bool sent = session->direct ? ikcp_send(session->d->kcp, (const char *)answer - 2, (int)answer_size + 2) >= 0
@@ -1785,12 +1844,63 @@ static void session_pump_local(cz_session *session, cz_stream *stream)
 
 /* ---- Session: start ----------------------------------------------------------------------- */
 
+static bool heap_allows_another(size_t needed);
+
+/*
+ * Whether a session admitted with the smaller budget of a direct session (CZ_DIRECT_SESSION_HEAP)
+ * may open the relay connection, which needs CZ_SESSION_HEAP. Alone, it may: the whole heap is its.
+ * Next to others, with replace_when_full, the oldest session opened to this device makes room, as
+ * when an offer comes in; otherwise the session ends.
+ */
+static bool relay_has_room(cz_session *session)
+{
+    cz_agent *agent = session->agent;
+    if (heap_allows_another(CZ_SESSION_HEAP)) {
+        return true;
+    }
+    bool others = false;
+    int oldest = -1;
+    for (int i = 0; i < SESSION_SLOTS; i++) {
+        cz_session *other = agent->sessions[i];
+        if (other == NULL || other == session || other->ended) {
+            continue;
+        }
+        others = true;
+        if (agent->replace_when_full && !session->initiator && !other->initiator
+            && (oldest < 0 || (int32_t)(other->created - agent->sessions[oldest]->created) < 0)) {
+            oldest = i;
+        }
+    }
+    if (!others) {
+        return true;
+    }
+    if (oldest >= 0) {
+        agent_log(agent, "session %s: not enough memory for the relay next to the running sessions (%u bytes free); the oldest one makes room",
+                  session->grant.session_id, (unsigned)cz_free_heap());
+        session_end(agent->sessions[oldest], "SESSION_CLOSED", true);
+        session_free(agent->sessions[oldest]);
+        others = false;
+        for (int i = 0; i < SESSION_SLOTS; i++) {
+            others = others || (agent->sessions[i] != NULL && agent->sessions[i] != session);
+        }
+        if (!others || heap_allows_another(CZ_SESSION_HEAP)) {
+            return true;
+        }
+    }
+    agent_log(agent, "session %s: not enough memory for the relay next to the running sessions (%u bytes free)", session->grant.session_id, (unsigned)cz_free_heap());
+    return false;
+}
+
 static void session_connect_relay(cz_session *session)
 {
     cz_agent *agent = session->agent;
     char error[40];
     if (!session->grant.mode_relay || session->grant.relay_url[0] == '\0') {
         session_end(session, "DIRECT_UNAVAILABLE", false);
+        return;
+    }
+    if (!relay_has_room(session)) {
+        session_end(session, "DEVICE_REJECTED", false);
         return;
     }
     session->direct = false;
@@ -2227,11 +2337,12 @@ static void fetch_grant_keys(cz_agent *agent)
         }
     }
     if (status == 200) {
-        cz_grant_key keys[CZ_MAX_GRANT_KEYS];
-        int count = cz_grant_keys_parse(agent->scratch, strlen(agent->scratch), keys, CZ_MAX_GRANT_KEYS);
+        /* About 4 KB with the ML-DSA keys: on the heap for the moment, not on the task's stack. */
+        cz_grant_key *keys = (cz_grant_key *)calloc(CZ_MAX_GRANT_KEYS, sizeof *keys);
+        int count = keys != NULL ? cz_grant_keys_parse(agent->scratch, strlen(agent->scratch), keys, CZ_MAX_GRANT_KEYS) : 0;
         if (count > 0) {
             /* A document without a usable key does not take away the keys this device has. */
-            memcpy(agent->grant_keys, keys, sizeof keys);
+            memcpy(agent->grant_keys, keys, sizeof agent->grant_keys);
             agent->grant_key_count = count;
             for (int i = agent->grant_key_count - 1; i >= 0; i--) {
                 if (grant_key_forgotten(agent, agent->grant_keys[i].kid)) {
@@ -2239,6 +2350,7 @@ static void fetch_grant_keys(cz_agent *agent)
                 }
             }
         }
+        free(keys);
     }
 }
 
@@ -2333,14 +2445,10 @@ static void session_take_grant(cz_session *session, char *token, bool peer_direc
     session->lease_expires = session->grant.issued_at + session->grant.lease_seconds;
 }
 
-/* Whether the heap leaves room for one more session next to the running ones (CZ_SESSION_HEAP). */
-static bool heap_allows_another(void)
+/* Whether `needed` bytes of heap are free: room for one more session next to the running ones. */
+static bool heap_allows_another(size_t needed)
 {
-#if CZ_SESSION_HEAP > 0
-    return cz_free_heap() >= CZ_SESSION_HEAP;
-#else
-    return true;
-#endif
+    return needed == 0 || cz_free_heap() >= needed;
 }
 
 /*
@@ -2418,7 +2526,7 @@ static void handle_offer(cz_agent *agent, cz_span data)
                 session_end(agent->sessions[slot], "SESSION_CLOSED", true);
                 session_free(agent->sessions[slot]);
             }
-        } else if (running && !heap_allows_another()) {
+        } else if (running && !heap_allows_another(direct ? CZ_DIRECT_SESSION_HEAP : CZ_SESSION_HEAP)) {
             /*
              * No memory for the new one next to the running ones. With replace_when_full the oldest session
              * opened to this device makes room for it, at once: the newcomer's handshake needs that memory.
@@ -2444,7 +2552,7 @@ static void handle_offer(cz_agent *agent, cz_span data)
                 for (int i = 0; i < SESSION_SLOTS; i++) {
                     others = others || agent->sessions[i] != NULL;
                 }
-                if (others && !heap_allows_another()) {
+                if (others && !heap_allows_another(direct ? CZ_DIRECT_SESSION_HEAP : CZ_SESSION_HEAP)) {
                     agent_log(agent, "connection from %s: still not enough memory (%u bytes free)", peer_name, (unsigned)cz_free_heap());
                     slot = -1;
                 }
@@ -2722,11 +2830,12 @@ static void handle_lease_grant(cz_agent *agent, cz_session *session, cz_span dat
     }
     session->lease_renew_at = agent_now(agent) + (session->lease_expires - agent_now(agent)) / 2;
 
-    uint8_t *payload = session_payload(session);
-    int length = snprintf((char *)payload + 4, MAX_DATA - 4, "{\"lease\":{\"grant\":\"%s\"}}", token);
-    if (length > 0 && length < MAX_DATA - 4) {
-        put32(payload, (uint32_t)length);
-        stream_send(session, &session->control, (size_t)length + 4);
+    /* With its grant of about 4,200 characters the message takes two frames; the device reads up to CONTROL_SIZE. */
+    uint8_t *message = (uint8_t *)agent->scratch;
+    int length = snprintf((char *)message + 4, CONTROL_SIZE - 4, "{\"lease\":{\"grant\":\"%s\"}}", token);
+    if (length > 0 && length < CONTROL_SIZE - 4) {
+        put32(message, (uint32_t)length);
+        stream_send_bytes(session, &session->control, message, (size_t)length + 4);
     }
     if (!session->ended && !session->direct && session->relay.conn != NULL) {
         char *text = agent->scratch + CZ_WS_HEADROOM;
@@ -2941,7 +3050,8 @@ static void rate_limited(cz_agent *agent, cz_span data, const char *re)
             }
             if (session->lease_request_id != 0 || session->lease_renew_at < agent_now(agent) + wait) {
                 session->lease_request_id = 0;
-                session->lease_renew_at = agent_now(agent) + wait;
+                /* agent_now counts whole seconds: one more, so that the wait is never shorter than asked. */
+                session->lease_renew_at = agent_now(agent) + wait + 1;
                 session->lease_held = true;
             }
         }

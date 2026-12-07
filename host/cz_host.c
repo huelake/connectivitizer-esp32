@@ -3,7 +3,8 @@
  * environment. It is what the interoperability tests run against the other SDKs, and a way to
  * try the library without hardware.
  *
- *   cz_host selftest          check the cryptography against published test vectors
+ *   cz_host selftest [dir]    check the cryptography against published test vectors and those of the
+ *                             protocol (dir: docs/protocol/vectors, found by itself in the repository)
  *   cz_host                   run a device:
  *     CZ_API_URL, CZ_DEVICE_KEY, CZ_DEVICE_NAME, CZ_SHARED_KEY
  *     CZ_TARGET               host:port of the local application to expose as CZ_SERVICE (default api)
@@ -16,6 +17,7 @@
  * stdin closing, stops it.
  */
 #include "../src/cz_internal.h"
+#include "../src/vendor/mlkem_native.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,7 +66,7 @@ static void from_hex(const char *hex, uint8_t *out)
 
 static void expect_hex(const char *what, const uint8_t *actual, size_t size, const char *expected)
 {
-    char text[400];
+    char *text = (char *)malloc(2 * size + 1);
     cz_hex(actual, size, text);
     if (strcmp(text, expected) != 0) {
         printf("FAIL %s\n  expected %s\n  actual   %s\n", what, expected, text);
@@ -72,6 +74,7 @@ static void expect_hex(const char *what, const uint8_t *actual, size_t size, con
     } else {
         printf("ok   %s\n", what);
     }
+    free(text);
 }
 
 static void expect(const char *what, bool condition)
@@ -82,9 +85,302 @@ static void expect(const char *what, bool condition)
     }
 }
 
-static int selftest(void)
+/* A file of docs/protocol/vectors, terminated; NULL when it cannot be read. */
+static char *read_vector_file(const char *folder, const char *name, size_t *length)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", folder, name);
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return NULL;
+    }
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    char *text = size > 0 ? (char *)malloc((size_t)size + 1) : NULL;
+    if (text != NULL && fread(text, 1, (size_t)size, file) != (size_t)size) {
+        free(text);
+        text = NULL;
+    }
+    fclose(file);
+    if (text != NULL) {
+        text[size] = '\0';
+        *length = (size_t)size;
+    }
+    return text;
+}
+
+/* A string member of a vector, copied (and freed by the caller); NULL when absent. */
+static char *vector_text(cz_span object, const char *member)
+{
+    cz_span value;
+    if (!cz_json_member(object, member, &value)) {
+        return NULL;
+    }
+    char *text = (char *)malloc(value.length + 1);
+    if (text != NULL && !cz_json_string(value, text, value.length + 1)) {
+        free(text);
+        text = NULL;
+    }
+    return text;
+}
+
+/* A hex member of a vector, decoded into memory the caller frees; *size its length. */
+static uint8_t *vector_bytes(cz_span object, const char *member, size_t *size)
+{
+    char *hex = vector_text(object, member);
+    size_t length = hex != NULL ? strlen(hex) / 2 : 0;
+    uint8_t *bytes = (uint8_t *)malloc(length + 1);
+    if (hex != NULL) {
+        from_hex(hex, bytes);
+    }
+    free(hex);
+    *size = length;
+    return bytes;
+}
+
+/* docs/protocol/vectors/noise-nnpsk0-hfs.json: the shared-key handshake, byte for byte as the other SDKs. */
+static void noise_vectors(const char *folder)
+{
+    size_t length = 0;
+    char *json = read_vector_file(folder, "noise-nnpsk0-hfs.json", &length);
+    expect("noise-nnpsk0-hfs.json is readable", json != NULL);
+    if (json == NULL) {
+        return;
+    }
+    cz_span document = { json, length };
+    cz_span vector;
+    cz_json_member(document, "handshake", &vector);
+    size_t prologue_size, key_size, size, payload1_size, payload2_size, message1_size, message2_size;
+    uint8_t *prologue = vector_bytes(vector, "prologue", &prologue_size);
+    uint8_t *key = vector_bytes(vector, "psk", &key_size);
+    uint8_t *initiator_private = vector_bytes(vector, "initiatorEphemeral", &size);
+    uint8_t *kem_seed = vector_bytes(vector, "initiatorKemSeed", &size);
+    uint8_t *responder_private = vector_bytes(vector, "responderEphemeral", &size);
+    uint8_t *kem_random = vector_bytes(vector, "responderKemRandom", &size);
+    uint8_t *payload1 = vector_bytes(vector, "payload1", &payload1_size);
+    uint8_t *payload2 = vector_bytes(vector, "payload2", &payload2_size);
+    char *expected1 = vector_text(vector, "message1");
+    char *expected2 = vector_text(vector, "message2");
+    char *initiator_key = vector_text(vector, "initiatorToResponderKey");
+    char *responder_key = vector_text(vector, "responderToInitiatorKey");
+    message1_size = CZ_HANDSHAKE_FIRST_SIZE + payload1_size;
+    message2_size = CZ_HANDSHAKE_SECOND_SIZE + payload2_size;
+    expect("noise: message sizes as the vector's", expected1 != NULL && strlen(expected1) == 2 * message1_size && expected2 != NULL
+                                                         && strlen(expected2) == 2 * message2_size);
+
+    /* The states are on the heap, as in the agent. */
+    cz_noise_handshake *initiator = (cz_noise_handshake *)malloc(sizeof *initiator);
+    cz_noise_handshake *responder = (cz_noise_handshake *)malloc(sizeof *responder);
+    cz_noise_transport initiator_keys, responder_keys;
+    uint8_t *message1 = (uint8_t *)malloc(message1_size);
+    uint8_t *message2 = (uint8_t *)malloc(message2_size);
+    uint8_t *copy = (uint8_t *)malloc(message2_size);
+    uint8_t received[64];
+    expect("noise: initiator writes message 1",
+           cz_noise_initiate(initiator, prologue, prologue_size, key, initiator_private, kem_seed, payload1, payload1_size, message1));
+    expect_hex("noise message 1", message1, message1_size, expected1);
+
+    uint8_t wrong_key[32];
+    memset(wrong_key, 7, sizeof wrong_key);
+    expect("noise: another key is refused", !cz_noise_respond_begin(responder, prologue, prologue_size, wrong_key, message1, message1_size, received));
+    expect("noise: another prologue is refused", !cz_noise_respond_begin(responder, prologue, prologue_size - 1, key, message1, message1_size, received));
+    message1[100] ^= 1;
+    expect("noise: an altered ML-KEM key is refused", !cz_noise_respond_begin(responder, prologue, prologue_size, key, message1, message1_size, received));
+    message1[100] ^= 1;
+    expect("noise: the right key is accepted", cz_noise_respond_begin(responder, prologue, prologue_size, key, message1, message1_size, received));
+    expect("noise: payload 1 arrives", memcmp(received, payload1, payload1_size) == 0);
+    expect("noise: responder writes message 2",
+           cz_noise_respond_finish(responder, responder_private, kem_random, payload2, payload2_size, message2, &responder_keys));
+    expect_hex("noise message 2", message2, message2_size, expected2);
+
+    /* An answer altered on the way is refused: the tag of the encrypted ML-KEM ciphertext does not verify. */
+    cz_noise_handshake *spare = (cz_noise_handshake *)malloc(sizeof *spare);
+    cz_noise_transport spare_keys;
+    memcpy(spare, initiator, sizeof *spare);
+    memcpy(copy, message2, message2_size);
+    copy[CZ_KEY_SIZE + 10] ^= 1;
+    expect("noise: an altered answer is refused", !cz_noise_initiate_finish(spare, copy, message2_size, received, &spare_keys));
+    free(spare);
+
+    expect("noise: initiator reads message 2", cz_noise_initiate_finish(initiator, message2, message2_size, received, &initiator_keys));
+    expect("noise: payload 2 arrives", memcmp(received, payload2, payload2_size) == 0);
+    expect_hex("noise: initiator-to-responder key", initiator_keys.send_key, 32, initiator_key);
+    expect_hex("noise: responder-to-initiator key", initiator_keys.receive_key, 32, responder_key);
+    expect("noise: both ends hold the same keys", memcmp(initiator_keys.send_key, responder_keys.receive_key, 32) == 0
+                                                      && memcmp(initiator_keys.receive_key, responder_keys.send_key, 32) == 0);
+
+    /* The transport messages of the vector: each direction counts its own messages from zero. */
+    cz_span list;
+    cz_span entry;
+    size_t cursor = 0;
+    int number = 0;
+    cz_json_member(document, "transport", &list);
+    while (cz_json_next(list, &cursor, &entry)) {
+        char *direction = vector_text(entry, "direction");
+        char *ciphertext = vector_text(entry, "ciphertext");
+        size_t plaintext_size;
+        uint8_t *plaintext = vector_bytes(entry, "plaintext", &plaintext_size);
+        bool from_initiator = direction != NULL && strcmp(direction, "initiator") == 0;
+        uint8_t buffer[256];
+        char what[64];
+        memcpy(buffer, plaintext, plaintext_size);
+        cz_noise_encrypt(from_initiator ? &initiator_keys : &responder_keys, buffer, plaintext_size);
+        snprintf(what, sizeof what, "noise transport %d (%s)", ++number, direction);
+        expect_hex(what, buffer, plaintext_size + CZ_TAG_SIZE, ciphertext);
+        snprintf(what, sizeof what, "noise transport %d is decrypted", number);
+        expect(what, cz_noise_decrypt(from_initiator ? &responder_keys : &initiator_keys, buffer, plaintext_size + CZ_TAG_SIZE)
+                         && memcmp(buffer, plaintext, plaintext_size) == 0);
+        free(direction);
+        free(ciphertext);
+        free(plaintext);
+    }
+    expect("noise: four transport messages", number == 4);
+    uint8_t buffer[64] = "altered";
+    cz_noise_encrypt(&responder_keys, buffer, 7);
+    buffer[3] ^= 1;
+    expect("noise: an altered message is refused", !cz_noise_decrypt(&initiator_keys, buffer, 7 + CZ_TAG_SIZE));
+
+    /* The prologue of a session: what the agent passes for a session id and a grant. */
+    cz_span section;
+    cz_json_member(document, "prologue", &section);
+    char *session_id = vector_text(section, "sessionId");
+    char *grant_token = vector_text(section, "grantToken");
+    char *grant_hash = vector_text(section, "grantHash");
+    size_t bytes_size;
+    uint8_t *bytes = vector_bytes(section, "bytes", &bytes_size);
+    uint8_t digest[32];
+    char hash[65];
+    char text[256];
+    cz_sha256(grant_token, strlen(grant_token), digest);
+    cz_hex(digest, 32, hash);
+    expect("noise: the prologue's grant hash", strcmp(hash, grant_hash) == 0);
+    int text_size = snprintf(text, sizeof text, "cz-e2e-shared-key/2|%s|%s", session_id, hash);
+    expect("noise: the prologue", (size_t)text_size == bytes_size && memcmp(text, bytes, bytes_size) == 0);
+
+    /* FIPS 203, section 7.2: an encapsulation key with coefficients of q or more is refused. */
+    uint8_t *bad_key = (uint8_t *)malloc(CZ_KEM_PUBLIC_SIZE);
+    uint8_t *ciphertext = (uint8_t *)malloc(CZ_KEM_CIPHERTEXT_SIZE);
+    memset(bad_key, 0xff, CZ_KEM_PUBLIC_SIZE);
+    expect("ml-kem: an invalid encapsulation key is refused", cz_mlkem768_enc_derand(ciphertext, digest, bad_key, kem_random) != 0);
+
+    free(bad_key);
+    free(ciphertext);
+    free(session_id);
+    free(grant_token);
+    free(grant_hash);
+    free(bytes);
+    free(initiator);
+    free(responder);
+    free(message1);
+    free(message2);
+    free(copy);
+    free(prologue);
+    free(key);
+    free(initiator_private);
+    free(kem_seed);
+    free(responder_private);
+    free(kem_random);
+    free(payload1);
+    free(payload2);
+    free(expected1);
+    free(expected2);
+    free(initiator_key);
+    free(responder_key);
+    free(json);
+}
+
+/* docs/protocol/vectors/grants.json: hybrid signatures (ML-DSA-44 and ES256), audience and time. */
+static void grant_vectors(const char *folder)
+{
+    size_t length = 0;
+    char *json = read_vector_file(folder, "grants.json", &length);
+    expect("grants.json is readable", json != NULL);
+    if (json == NULL) {
+        return;
+    }
+    cz_span document = { json, length };
+    cz_span value;
+    int64_t now = 0;
+    cz_json_member(document, "now", &value);
+    cz_json_int(value, &now);
+
+    cz_span jwks;
+    cz_grant_key *keys = (cz_grant_key *)calloc(CZ_MAX_GRANT_KEYS, sizeof *keys);
+    cz_json_member(document, "jwks", &jwks);
+    int key_count = cz_grant_keys_parse(jwks.at, jwks.length, keys, CZ_MAX_GRANT_KEYS);
+    expect("grants: the JWKS key is read", key_count == 1 && strcmp(keys[0].kid, "grant-2026-01") == 0);
+    const char *classical = "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"old\",\"x\":\"YP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Y\","
+                            "\"y\":\"eQP-EAi4vJmkGunpVii8ZPLxsgwtfp9Rd6PClNRGIpk\"}]}";
+    cz_grant_key ignored;
+    expect("grants: a key without ML-DSA is ignored", cz_grant_keys_parse(classical, strlen(classical), &ignored, 1) == 0);
+
+    uint8_t *scratch = (uint8_t *)malloc(8192);
+    cz_span cases;
+    cz_span entry;
+    size_t cursor = 0;
+    int count = 0;
+    cz_json_member(document, "cases", &cases);
+    while (cz_json_next(cases, &cursor, &entry)) {
+        char *name = vector_text(entry, "name");
+        char *token = vector_text(entry, "token");
+        const char *windows[2] = { "atSessionStart", "duringLease" };
+        for (int i = 0; i < 2; i++) {
+            char *wanted = vector_text(entry, windows[i]);
+            cz_grant grant;
+            const char *result = cz_grant_verify(token, keys, key_count, now, i == 0, scratch, 8192, &grant);
+            char what[96];
+            snprintf(what, sizeof what, "grant %s, %s: %s", name, windows[i], wanted);
+            expect(what, strcmp(wanted, "valid") == 0 ? result == NULL : result != NULL && strcmp(result, wanted) == 0);
+            if (count == 0 && i == 0 && result == NULL) {
+                expect("grant valid: its claims", strcmp(grant.session_id, "6f1c2a9e0b3d4c5e8f7a6b5c4d3e2f10") == 0 && strcmp(grant.device_id, "dev_01") == 0
+                                                      && grant.shared_key && grant.lease_seconds == 600);
+            }
+            free(wanted);
+        }
+        count++;
+        free(name);
+        free(token);
+    }
+    expect("grants: eight cases", count == 8);
+
+    cz_span section;
+    cz_json_member(document, "hash", &section);
+    char *token = vector_text(section, "token");
+    char *wanted = vector_text(section, "sha256");
+    uint8_t digest[32];
+    cz_sha256(token, strlen(token), digest);
+    expect_hex("grant hash", digest, 32, wanted);
+    free(token);
+    free(wanted);
+    free(scratch);
+    free(keys);
+    free(json);
+}
+
+/* Where docs/protocol/vectors is when cz_host runs from host/ or host/build/ of the repository. */
+static const char *find_vectors(void)
+{
+    static const char *candidates[] = { "../../../docs/protocol/vectors", "../../../../docs/protocol/vectors", "docs/protocol/vectors" };
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/grants.json", candidates[i]);
+        FILE *file = fopen(path, "rb");
+        if (file != NULL) {
+            fclose(file);
+            return candidates[i];
+        }
+    }
+    return candidates[0];
+}
+
+static int selftest(const char *vectors)
 {
     uint8_t digest[32];
+    if (vectors == NULL) {
+        vectors = find_vectors();
+    }
+    printf("test vectors from %s\n", vectors);
 
     /* SHA-256 and HMAC: FIPS 180-4 and RFC 4231. */
     cz_sha256("abc", 3, digest);
@@ -96,46 +392,8 @@ static int selftest(void)
     cz_hmac_sha256(hmac_key, sizeof hmac_key, "Hi There", 8, digest);
     expect_hex("hmac-sha256 (RFC 4231 case 1)", digest, 32, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
 
-    /* The published vector for Noise_NNpsk0_25519_ChaChaPoly_SHA256 (cacophony): the same one the
-       .NET and the TypeScript implementation are checked against. */
-    uint8_t prologue[9], key[32], initiator_private[32], responder_private[32], payload1[16], payload2[15];
-    from_hex("4a6f686e2047616c74", prologue);
-    from_hex("54686973206973206d7920417573747269616e20706572737065637469766521", key);
-    from_hex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a", initiator_private);
-    from_hex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b", responder_private);
-    from_hex("4c756477696720766f6e204d69736573", payload1);
-    from_hex("4d757272617920526f746862617264", payload2);
-
-    cz_noise_handshake initiator, responder;
-    cz_noise_transport initiator_keys, responder_keys;
-    uint8_t message1[32 + 16 + 16], message2[32 + 15 + 16], received[64];
-    cz_noise_initiate(&initiator, prologue, sizeof prologue, key, initiator_private, payload1, sizeof payload1, message1);
-    expect_hex("noise message 1", message1, sizeof message1,
-               "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794479b962b8aff8485742ac32f905ba45369e2465fb59e138a93d67a0d1266b6a54");
-
-    uint8_t wrong_key[32];
-    memset(wrong_key, 7, sizeof wrong_key);
-    expect("noise: another key is refused", !cz_noise_respond_begin(&responder, prologue, sizeof prologue, wrong_key, message1, sizeof message1, received));
-    expect("noise: another prologue is refused", !cz_noise_respond_begin(&responder, prologue, sizeof prologue - 1, key, message1, sizeof message1, received));
-    expect("noise: the right key is accepted", cz_noise_respond_begin(&responder, prologue, sizeof prologue, key, message1, sizeof message1, received));
-    expect("noise: payload 1 arrives", memcmp(received, payload1, sizeof payload1) == 0);
-    expect("noise: responder finishes", cz_noise_respond_finish(&responder, responder_private, payload2, sizeof payload2, message2, &responder_keys));
-    expect_hex("noise message 2", message2, sizeof message2,
-               "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d6062704d5a9c422a8e834423f8c1feada7e8d0d910a1a2cd030fb584221e3");
-    expect("noise: initiator finishes", cz_noise_initiate_finish(&initiator, message2, sizeof message2, received, &initiator_keys));
-    expect("noise: payload 2 arrives", memcmp(received, payload2, sizeof payload2) == 0);
-
-    /* The transport messages of the vector: each direction counts its own messages from zero. */
-    uint8_t buffer[64];
-    from_hex("462e20412e20486179656b", buffer);
-    cz_noise_encrypt(&initiator_keys, buffer, 11);
-    expect_hex("noise transport 1", buffer, 11 + 16, "e632c3763d7669067383433197a3baddf146e9e70ad4b4e9e59e0f");
-    expect("noise: the device decrypts it", cz_noise_decrypt(&responder_keys, buffer, 11 + 16) && memcmp(buffer, "F. A. Hayek", 11) == 0);
-    from_hex("4361726c204d656e676572", buffer);
-    cz_noise_encrypt(&responder_keys, buffer, 11);
-    expect_hex("noise transport 2", buffer, 11 + 16, "64c6bee32ea91c8474bb4c21d7a700109ad45af77b29764ba5eb1e");
-    buffer[3] ^= 1;
-    expect("noise: an altered message is refused", !cz_noise_decrypt(&initiator_keys, buffer, 11 + 16));
+    noise_vectors(vectors);
+    grant_vectors(vectors);
 
     /* Encodings and JSON. */
     uint8_t decoded[40];
@@ -185,7 +443,7 @@ static const char *env(const char *name, const char *fallback)
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "selftest") == 0) {
-        return selftest();
+        return selftest(argc > 2 ? argv[2] : NULL);
     }
 
     char host[64] = "127.0.0.1";

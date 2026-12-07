@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define CZ_VERSION "1.3.13"
+#define CZ_VERSION "2.0.17"
 
 /* Limits. They decide how much memory an agent uses; change them with compiler definitions. */
 #ifndef CZ_MAX_SERVICES
@@ -35,7 +35,7 @@ extern "C" {
 #endif
 #ifndef CZ_MAX_SESSIONS
 #if defined(ESP_PLATFORM)
-#define CZ_MAX_SESSIONS 1 /* a session over the relay holds a TLS connection: about 45 KB of heap */
+#define CZ_MAX_SESSIONS 1 /* a session over the relay holds a TLS connection: about 70 KB of heap */
 #else
 #define CZ_MAX_SESSIONS 4
 #endif

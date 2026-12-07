@@ -1,15 +1,43 @@
 /*
  * Session grants (protocol section 2): the control plane's signed statement that one initiator
  * may open one session to this device. The device acts on a grant because its signature checks
- * out, not because of the connection it arrived on. Signatures are ECDSA P-256 over SHA-256
- * (JWS ES256), verified with micro-ecc (vendor/uECC.c).
+ * out, not because of the connection it arrived on. The signature is hybrid (JWS alg
+ * "ML-DSA-44+ES256"): an ML-DSA-44 signature, verified with mldsa-native (vendor/mldsa_native.c),
+ * followed by an ECDSA P-256 signature over SHA-256, verified with micro-ecc (vendor/uECC.c). Both
+ * must verify, so a grant stays unforgeable as long as either algorithm holds.
  */
 #include "cz_internal.h"
 
+#include "vendor/mldsa_native.h"
 #include "vendor/uECC.h"
 
 #define CLOCK_SKEW_SECONDS 30
-#define MAX_TOKEN_LENGTH 2048
+/* A grant is about 4,200 characters, 3,312 of them the signature (protocol section 12). */
+#define MAX_TOKEN_LENGTH 6144
+#define HYBRID_ALGORITHM "ML-DSA-44+ES256"
+#define SIGNATURE_SIZE (CZ_MLDSA_SIGNATURE_SIZE + CZ_ES256_SIGNATURE_SIZE)
+
+/* The ML-DSA context string of every token the control plane signs (FIPS 204). */
+static const uint8_t jws_context[] = { 'c', 'z', '-', 'j', 'w', 's', '-', 'v', '1' };
+
+/*
+ * Decodes a base64url string value straight from the document. Such a value has no escapes; this
+ * way the 1,750 characters of an ML-DSA key need no copy. Returns the length, or -1.
+ */
+static int json_base64(cz_span value, uint8_t *out, size_t capacity)
+{
+    if (value.length < 2 || value.at[0] != '"' || value.at[value.length - 1] != '"' || memchr(value.at, '\\', value.length) != NULL) {
+        return -1;
+    }
+    return cz_base64_decode(value.at + 1, value.length - 2, out, capacity);
+}
+
+static bool member_is(cz_span object, const char *member, const char *expected)
+{
+    cz_span value;
+    char text[24];
+    return cz_json_member(object, member, &value) && cz_json_string(value, text, sizeof text) && strcmp(text, expected) == 0;
+}
 
 int cz_grant_keys_parse(const char *json, size_t length, cz_grant_key *keys, int capacity)
 {
@@ -23,21 +51,17 @@ int cz_grant_keys_parse(const char *json, size_t length, cz_grant_key *keys, int
     }
     while (count < capacity && cz_json_next(list, &cursor, &jwk)) {
         cz_span value;
-        char text[64];
         cz_grant_key *key = &keys[count];
-        if (!cz_json_member(jwk, "kty", &value) || !cz_json_string(value, text, sizeof text) || strcmp(text, "EC") != 0) {
-            continue;
-        }
-        if (!cz_json_member(jwk, "crv", &value) || !cz_json_string(value, text, sizeof text) || strcmp(text, "P-256") != 0) {
+        /* Entries of any other type or algorithm are not ours to use (protocol section 11.6). */
+        if (!member_is(jwk, "kty", "HYBRID") || !member_is(jwk, "alg", HYBRID_ALGORITHM) || !member_is(jwk, "crv", "P-256")) {
             continue;
         }
         if (!cz_json_member(jwk, "kid", &value) || !cz_json_string(value, key->kid, sizeof key->kid) || key->kid[0] == '\0') {
             continue;
         }
-        if (!cz_json_member(jwk, "x", &value) || !cz_json_string(value, text, sizeof text) || cz_base64_decode(text, strlen(text), key->public_key, 32) != 32) {
-            continue;
-        }
-        if (!cz_json_member(jwk, "y", &value) || !cz_json_string(value, text, sizeof text) || cz_base64_decode(text, strlen(text), key->public_key + 32, 32) != 32) {
+        if (!cz_json_member(jwk, "x", &value) || json_base64(value, key->public_key, 32) != 32
+            || !cz_json_member(jwk, "y", &value) || json_base64(value, key->public_key + 32, 32) != 32
+            || !cz_json_member(jwk, "pub", &value) || json_base64(value, key->ml_dsa_key, sizeof key->ml_dsa_key) != CZ_MLDSA_PUBLIC_SIZE) {
             continue;
         }
         /* A point that is not on the curve is not a key. */
@@ -88,9 +112,9 @@ const char *cz_grant_verify(const char *token, const cz_grant_key *keys, int key
         return invalid;
     }
     cz_span header = { (const char *)scratch, (size_t)header_length };
-    char algorithm[8];
+    char algorithm[sizeof HYBRID_ALGORITHM];
     char kid[24];
-    if (!read_text(header, "alg", algorithm, sizeof algorithm) || strcmp(algorithm, "ES256") != 0 || !read_text(header, "kid", kid, sizeof kid)) {
+    if (!read_text(header, "alg", algorithm, sizeof algorithm) || strcmp(algorithm, HYBRID_ALGORITHM) != 0 || !read_text(header, "kid", kid, sizeof kid)) {
         return invalid;
     }
     const cz_grant_key *key = NULL;
@@ -103,14 +127,24 @@ const char *cz_grant_verify(const char *token, const cz_grant_key *keys, int key
         return invalid;
     }
 
-    /* Signature over "header.payload", exactly as transmitted. */
-    uint8_t signature[65];
+    /*
+     * Both signatures are over "header.payload", exactly as transmitted. The 2,484 bytes of the
+     * signature are decoded into the scratch memory (shorter than their base64 text, so shorter than
+     * the token), not onto the stack.
+     */
+    const uint8_t *signing_input = (const uint8_t *)token;
+    size_t signing_input_size = (size_t)(last_dot - token);
+    uint8_t *signature = scratch;
     uint8_t digest[CZ_SHA256_SIZE];
-    if (cz_base64_decode(last_dot + 1, strlen(last_dot + 1), signature, sizeof signature) != 64) {
+    if (cz_base64_decode(last_dot + 1, strlen(last_dot + 1), signature, scratch_size) != SIGNATURE_SIZE) {
         return invalid;
     }
-    cz_sha256(token, (size_t)(last_dot - token), digest);
-    if (!uECC_verify(key->public_key, digest, sizeof digest, signature, uECC_secp256r1())) {
+    cz_sha256(signing_input, signing_input_size, digest);
+    if (!uECC_verify(key->public_key, digest, sizeof digest, signature + CZ_MLDSA_SIGNATURE_SIZE, uECC_secp256r1())) {
+        return invalid;
+    }
+    /* Pure ML-DSA-44 with its context string. Borrows about 9 KB of heap for the moment (vendor/mldsa_native_config.h). */
+    if (cz_mldsa44_verify(signature, signing_input, signing_input_size, jws_context, sizeof jws_context, key->ml_dsa_key) != 0) {
         return invalid;
     }
 
